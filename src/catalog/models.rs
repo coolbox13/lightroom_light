@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use crate::catalog::interner::{StringInterner, Sym};
 use crate::catalog::paths::PathRemapper;
-use crate::catalog::trees::{CollectionTreeNode, DateYearNode, FolderTreeNode};
+use crate::catalog::trees::{CollectionTreeNode, DateYearNode, FolderTreeNode, KeywordTreeNode};
 use crate::previews::index::PreviewIndex;
+use crate::previews::orientation::LrOrientation;
 
 #[derive(Debug, Clone)]
 pub struct CatalogData {
@@ -22,16 +23,27 @@ pub struct CatalogData {
     pub folder_tree: Vec<FolderTreeNode>,
     pub collection_tree: Vec<CollectionTreeNode>,
     pub date_tree: Vec<DateYearNode>,
+    pub keyword_tree: Vec<KeywordTreeNode>,
     pub collection_images: HashMap<i64, Vec<i64>>,
     pub keywords: HashMap<i64, Keyword>,
     pub photos: Vec<PhotoRecord>,
     pub stats: CatalogStats,
     pub preview_index: Option<Arc<PreviewIndex>>,
+    pub smart_previews_dir: Option<PathBuf>,
 }
 
 impl CatalogData {
     pub fn sym(&self, sym: Sym) -> &str {
         self.interner.resolve(sym)
+    }
+
+    /// Resolves the Smart Preview DNG path inside `<Catalog> Smart Previews.lrdata`, if present.
+    pub fn resolve_smart_preview_path(&self, photo: &PhotoRecord) -> Option<PathBuf> {
+        let dir = self.smart_previews_dir.as_ref()?;
+        let uuid = photo.file_id_global.as_str();
+        let first1 = uuid.get(0..1)?;
+        let first4 = uuid.get(0..4)?;
+        Some(dir.join(first1).join(first4).join(format!("{uuid}.dng")))
     }
 
     /// Resolves the original media file path on disk using `PathRemapper`.
@@ -79,6 +91,8 @@ pub struct CatalogStats {
     pub keyword_count: usize,
     pub format_counts: BTreeMap<String, usize>,
     pub label_counts: BTreeMap<String, usize>,
+    pub camera_counts: BTreeMap<String, usize>,
+    pub lens_counts: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,7 +151,7 @@ pub struct Keyword {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PickFlag {
     Rejected,
     Unflagged,
@@ -213,6 +227,7 @@ pub struct PhotoRecord {
     pub id_global: String,
     #[allow(dead_code)]
     pub file_id: i64,
+    pub file_id_global: String,
     pub folder_id: i64,
     pub filename: String,
     pub extension_upper: Sym,
@@ -222,18 +237,38 @@ pub struct PhotoRecord {
     pub color_label: Sym,
     pub width: u32,
     pub height: u32,
-    #[allow(dead_code)]
     pub orientation: Sym,
     pub copy_name: String,
     #[allow(dead_code)]
     pub pyramid_id_cache: Option<String>,
-    #[allow(dead_code)]
     pub aspect_ratio: Option<f32>,
     pub exif: ExifSummary,
     pub keyword_ids: Vec<i64>,
 }
 
 impl PhotoRecord {
+    /// Returns display aspect ratio (`width / height`), accounting for 90°/270° rotation.
+    pub fn display_aspect_ratio(&self, interner: &StringInterner) -> Option<f32> {
+        if let Some(ar) = self.aspect_ratio.filter(|v| v.is_finite() && *v > 0.0) {
+            return Some(ar);
+        }
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let ori = LrOrientation::from_code(interner.resolve(self.orientation));
+        let (w, h) = match ori {
+            LrOrientation::Rotate90Cw
+            | LrOrientation::Rotate270Cw
+            | LrOrientation::Rotate90FlipH
+            | LrOrientation::Rotate270FlipH => (self.height as f32, self.width as f32),
+            _ => (self.width as f32, self.height as f32),
+        };
+        Some(w / h)
+    }
+
+    pub fn has_gps(&self) -> bool {
+        self.exif.gps_lat.is_some() && self.exif.gps_lon.is_some()
+    }
     /// Extracts `YYYY` from an ISO-like Lightroom `captureTime` string (e.g. `2025-07-14T18:22:01`).
     pub fn capture_year(&self) -> Option<&str> {
         self.capture_time

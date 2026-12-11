@@ -4,6 +4,32 @@ Log of completed milestones and implemented features.
 
 ---
 
+## 2026-12-11 — v0.2.0: Full Backlog Release (Advanced Filtering, Compare Mode, Smart Previews, Batch Export & Diagnostics)
+- **Filtering, Search & Keyword Tree (`src/filters/mod.rs`, `src/catalog/trees.rs`, `src/ui/sidebar.rs`, `src/ui/filter_bar.rs`):**
+  - Hierarchical **Keywords** tab in the sidebar (`cat.keyword_tree`) with recursive counts, search filter, and branch scoping (`SidebarScope::KeywordBranch`).
+  - Collapsible **EXIF / More ▾** filter bar row: **Camera** dropdown, **Lens** dropdown, **Focal Length (mm)** min–max, **Aperture (f/)** min–max, **ISO** min–max, **Aspect Ratio** (`Landscape`, `Portrait`, `Square`, `Panorama`), and **GPS** (`Has GPS`, `No GPS`).
+  - **Saved Filter Presets** (`Presets ▾`): built-in presets (*Best Picks*, *Rated Portraits*, *Geotagged*, *Low Light*) plus Save & Delete user presets persisted in `config.toml`.
+- **Viewing & UX Upgrades (`src/previews/cache.rs`, `src/ui/grid.rs`, `src/ui/loupe.rs`, `src/ui/compare.rs`, `src/ui/mod.rs`):**
+  - **Smart Previews DNG Fallback Tier (`Smart Previews.lrdata`):** Resolves `{file_id_global[0]}/{file_id_global[0..4]}/{file_id_global}.dng` automatically in both preview display and export when `Previews.lrdata` misses.
+  - **Multi-Selection (`Click`, `⇧Click`, `⌘Click`, `⌘A`, `Esc`):** Works across both Grid and List views with visual primary/multi-selection borders and `"N selected"` status badge.
+  - **Loupe Filmstrip Bar:** Toggleable horizontal thumbnail strip at the bottom of Loupe view centered on the active photo.
+  - **Side-by-Side Compare View (`C` / `Compare` tab):** Select vs. Candidate panes with synchronized/independent 100% zoom & pan (`Lock Pan`), `Swap (X)`, candidate stepping (`←`/`→`), and "Make Select".
+  - **QuickLook (`⌘Y`) & Reveal Original in Finder (`⌘R`):** Available in Loupe, Inspector, and keyboard shortcuts via `/usr/bin/qlmanage -p` and `/usr/bin/open -R`.
+  - **Darkroom / Light Theme Toggle:** Switchable in Preferences (`⌘,`), persisted in `config.toml`, with adaptive Grid/Loupe/Compare/Inspector colors.
+- **Export & Metadata Upgrades (`src/export/exif.rs`, `src/export/mod.rs`, `src/ui/export_dialog.rs`):**
+  - **Pure-Rust EXIF APP1 Re-Injection:** Optionally stamps `DateTimeOriginal`, `Model`, `LensModel`, `FocalLength`, `FNumber`, `ISO`, and `GPS` from `.lrcat` back into exported JPEGs.
+  - **sRGB Color Profile Matching:** Optional macOS ColorSync `sips --matchTo sRGB Profile.icc` checkbox for web/messaging color accuracy.
+  - **Filename Templates (`{orig_name}`, `{date}`, `{year}`, `{month}`, `{seq}`):** Live output preview in the Export dialog.
+  - **Configurable Export Presets:** Built-in presets (*WhatsApp/Email 1600px*, *Full Preview JPEG 90%*, *Original to JPEG 2048px*) + Save/Delete persisted in `config.toml`.
+  - **Batch Export with Live Progress Bar & Cancel:** Exports multi-selected photos on a background thread with `AtomicBool` cancellation.
+- **Distribution, Preferences & In-App Diagnostics (`src/ui/schema_dialog.rs`, `src/ui/preferences.rs`, `scripts/build_macos.sh`):**
+  - **In-App Schema Compatibility Report (`Schema` button):** Displays `Adobe_DBVersion`, SQLite version, table checks, query row counts, and expandable column details.
+  - **Preferences Modal (`⌘,`):** Theme toggle, cache directory disk usage readout, target cache limit slider, **Clear Cache Now**, and **Reveal Cache in Finder**.
+  - **Universal Binary (`lipo`):** `scripts/build_macos.sh` now builds `AppleSilicon`, `Intel-Catalina` (`minos 10.15`), and `Universal` (`arm64 + x86_64`) `.app` bundles.
+  - 9/9 unit tests passing; verified against real 9,130-photo (with `Previews.lrdata` + `Smart Previews.lrdata`) and 269,427-photo LrC 15.4 catalogs.
+
+---
+
 ## 2026-12-11 — Phase 5 & Orientation Fix: Quick Export (HEIC/DNG/NEF), Clipboard Copy & Catalina `.app` Bundles
 - **Orientation Fix (`src/previews/orientation.rs`, `src/previews/cache.rs`):**
   - Empirically verified Lightroom Classic's 2-letter orientation codes against raw EXIF `0x0112` tags on real catalog files: `AB = EXIF 1 (0°)`, `BC = EXIF 6 (90° CW)`, `CD = EXIF 3 (180°)`, `DA = EXIF 8 (270° CW / 90° CCW)`. Fixed swapped `BC`/`DA` (which caused portrait images to render 180° upside down) and prevented double-rotation on `sips`-decoded HEIC/RAW originals.

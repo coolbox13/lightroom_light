@@ -1,10 +1,16 @@
+mod compare;
 mod export_dialog;
 mod filter_bar;
 mod grid;
 mod loupe;
+mod preferences;
+mod schema_dialog;
 mod sidebar;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Instant;
@@ -12,17 +18,23 @@ use std::time::Instant;
 use eframe::egui;
 
 use crate::catalog::models::{CatalogData, PickFlag};
+use crate::catalog::paths::PathRemapper;
 use crate::catalog::schema::SchemaProfile;
 use crate::catalog::{LoadProgress, OpenMode, load_catalog_with_progress};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ThemePreference};
 use crate::export::{ExportJob, ExportSource, copy_photo_to_clipboard, export_photo};
 use crate::filters::{FilterContext, FilterState, SidebarScope};
 use crate::previews::cache::PreviewManager;
 use crate::previews::orientation::LrOrientation;
-use crate::ui::export_dialog::{ExportDialogCommand, ExportDialogState, show_export_dialog};
-use crate::ui::filter_bar::show_filter_bar;
+use crate::ui::compare::{CompareState, show_compare_view};
+use crate::ui::export_dialog::{
+    BatchExportProgress, ExportDialogCommand, ExportDialogState, show_export_dialog,
+};
+use crate::ui::filter_bar::{FilterBarUiState, show_filter_bar};
 use crate::ui::grid::show_thumbnail_grid;
 use crate::ui::loupe::{LoupeState, show_loupe_view};
+use crate::ui::preferences::{PreferencesDialogState, show_preferences_dialog};
+use crate::ui::schema_dialog::{SchemaDialogState, show_schema_dialog};
 use crate::ui::sidebar::{SidebarTab, show_sidebar};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon_128.png");
@@ -40,8 +52,8 @@ fn load_app_icon() -> Option<egui::IconData> {
 pub fn run_gui(initial_catalog: Option<PathBuf>, profile: SchemaProfile) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Lightroom Light (Read-Only)")
-        .with_inner_size([1360.0, 860.0])
-        .with_min_inner_size([860.0, 560.0]);
+        .with_inner_size([1380.0, 880.0])
+        .with_min_inner_size([880.0, 580.0]);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -55,8 +67,8 @@ pub fn run_gui(initial_catalog: Option<PathBuf>, profile: SchemaProfile) -> anyh
         "Lightroom Light",
         options,
         Box::new(move |cc| {
-            configure_darkroom_theme(&cc.egui_ctx);
             let mut app = LightroomLightApp::new(profile);
+            apply_theme(&cc.egui_ctx, app.config.theme);
             if let Some(path) = initial_catalog {
                 app.start_loading_catalog(path, OpenMode::Auto, &cc.egui_ctx);
             }
@@ -66,11 +78,21 @@ pub fn run_gui(initial_catalog: Option<PathBuf>, profile: SchemaProfile) -> anyh
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
 }
 
-fn configure_darkroom_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = egui::Color32::from_rgb(34, 34, 36);
-    visuals.window_fill = egui::Color32::from_rgb(42, 42, 45);
-    ctx.set_visuals(visuals);
+fn apply_theme(ctx: &egui::Context, pref: ThemePreference) {
+    match pref {
+        ThemePreference::Darkroom => {
+            let mut visuals = egui::Visuals::dark();
+            visuals.panel_fill = egui::Color32::from_rgb(34, 34, 36);
+            visuals.window_fill = egui::Color32::from_rgb(42, 42, 45);
+            ctx.set_visuals(visuals);
+        }
+        ThemePreference::Light => {
+            let mut visuals = egui::Visuals::light();
+            visuals.panel_fill = egui::Color32::from_rgb(245, 246, 248);
+            visuals.window_fill = egui::Color32::from_rgb(252, 252, 254);
+            ctx.set_visuals(visuals);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +100,7 @@ enum ViewMode {
     Grid,
     List,
     Loupe,
+    Compare,
 }
 
 enum LoadMessage {
@@ -92,23 +115,40 @@ struct LoadingJob {
     rx: Receiver<LoadMessage>,
 }
 
+enum ExportWorkerMsg {
+    Progress(BatchExportProgress),
+    Finished(Result<String, String>),
+}
+
+struct ActiveExportJob {
+    rx: Receiver<ExportWorkerMsg>,
+    cancel_flag: Arc<AtomicBool>,
+    progress: BatchExportProgress,
+}
+
 struct LightroomLightApp {
     profile: SchemaProfile,
     config: AppConfig,
     catalog: Option<CatalogData>,
     previews: Option<PreviewManager>,
     loading: Option<LoadingJob>,
-    export_rx: Option<Receiver<Result<String, String>>>,
+    active_export: Option<ActiveExportJob>,
     toast_message: Option<(String, bool, Instant)>,
     error_message: Option<String>,
     filter_state: FilterState,
+    filter_bar_ui: FilterBarUiState,
     filtered_indices: Vec<usize>,
     selected_pos: Option<usize>,
+    selected_positions: BTreeSet<usize>,
+    anchor_pos: Option<usize>,
     view_mode: ViewMode,
     thumb_size: f32,
     grid_columns: usize,
     loupe_state: LoupeState,
+    compare_state: CompareState,
     export_dialog: ExportDialogState,
+    schema_dialog: SchemaDialogState,
+    preferences_dialog: PreferencesDialogState,
     show_inspector: bool,
     sidebar_tab: SidebarTab,
     sidebar_filter: String,
@@ -124,71 +164,191 @@ impl LightroomLightApp {
             catalog: None,
             previews: None,
             loading: None,
-            export_rx: None,
+            active_export: None,
             toast_message: None,
             error_message: None,
             filter_state: FilterState::default(),
+            filter_bar_ui: FilterBarUiState::default(),
             filtered_indices: Vec::new(),
             selected_pos: None,
+            selected_positions: BTreeSet::new(),
+            anchor_pos: None,
             view_mode: ViewMode::Grid,
             thumb_size: 185.0,
             grid_columns: 4,
             loupe_state: LoupeState::default(),
+            compare_state: CompareState::default(),
             export_dialog,
+            schema_dialog: SchemaDialogState::default(),
+            preferences_dialog: PreferencesDialogState::default(),
             show_inspector: true,
             sidebar_tab: SidebarTab::Folders,
             sidebar_filter: String::new(),
         }
     }
 
-    fn poll_export(&mut self) {
-        let Some(rx) = &self.export_rx else {
+    fn set_single_selection(&mut self, pos: usize) {
+        self.selected_pos = Some(pos);
+        self.selected_positions.clear();
+        self.selected_positions.insert(pos);
+        self.anchor_pos = Some(pos);
+    }
+
+    fn selected_photo_indices(&self) -> Vec<usize> {
+        if !self.selected_positions.is_empty() {
+            return self
+                .selected_positions
+                .iter()
+                .filter_map(|&pos| self.filtered_indices.get(pos).copied())
+                .collect();
+        }
+        self.selected_photo_idx().into_iter().collect()
+    }
+
+    fn enter_compare_mode(&mut self) {
+        if self.filtered_indices.len() < 2 {
             return;
-        };
-        if let Ok(result) = rx.try_recv() {
-            self.export_rx = None;
+        }
+        let mut iter = self.selected_positions.iter().copied();
+        let left = iter.next().or(self.selected_pos).unwrap_or(0);
+        let right = iter.next().unwrap_or_else(|| {
+            if left + 1 < self.filtered_indices.len() {
+                left + 1
+            } else {
+                left.saturating_sub(1)
+            }
+        });
+        self.compare_state.left_pos = left;
+        self.compare_state.right_pos = right;
+        self.compare_state.zoom_1_to_1 = false;
+        self.compare_state.left_pan = egui::Vec2::ZERO;
+        self.compare_state.right_pan = egui::Vec2::ZERO;
+        self.view_mode = ViewMode::Compare;
+    }
+
+    fn poll_export(&mut self) {
+        let mut finished: Option<Result<String, String>> = None;
+        if let Some(job) = &mut self.active_export {
+            while let Ok(msg) = job.rx.try_recv() {
+                match msg {
+                    ExportWorkerMsg::Progress(prog) => {
+                        job.progress = prog;
+                    }
+                    ExportWorkerMsg::Finished(res) => {
+                        finished = Some(res);
+                    }
+                }
+            }
+        }
+        if let Some(result) = finished {
+            self.active_export = None;
             match result {
                 Ok(msg) => {
                     self.toast_message = Some((msg, false, Instant::now()));
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "Export failed");
-                    self.toast_message = Some((format!("Export error: {err}"), true, Instant::now()));
+                    self.toast_message =
+                        Some((format!("Export error: {err}"), true, Instant::now()));
                 }
             }
         }
     }
 
-    fn start_export_job(&mut self, job: ExportJob, ctx: &egui::Context) {
+    fn start_batch_export(&mut self, jobs: Vec<ExportJob>, ctx: &egui::Context) {
+        if jobs.is_empty() {
+            return;
+        }
+        let total = jobs.len();
+        let first_name = jobs[0].base_name.clone();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel_flag);
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
+
         thread::spawn(move || {
-            let outcome = export_photo(&job).map(|res| {
-                let kb = res.file_bytes / 1024;
+            if total == 1 {
+                let res = export_photo(&jobs[0]).map(|ok| {
+                    let kb = ok.file_bytes / 1024;
+                    format!(
+                        "Exported {} ({}×{}, {} KB via {})",
+                        ok.output_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file"),
+                        ok.width,
+                        ok.height,
+                        kb,
+                        ok.source_used
+                    )
+                });
+                let _ = tx.send(ExportWorkerMsg::Finished(res.map_err(|e| format!("{e:#}"))));
+                ctx_clone.request_repaint();
+                return;
+            }
+
+            let mut succeeded = 0usize;
+            let mut failed = 0usize;
+            let mut total_bytes = 0u64;
+            let mut cancelled = false;
+
+            for (idx, job) in jobs.iter().enumerate() {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+                let _ = tx.send(ExportWorkerMsg::Progress(BatchExportProgress {
+                    completed: idx,
+                    total,
+                    current_name: job.base_name.clone(),
+                }));
+                ctx_clone.request_repaint();
+
+                match export_photo(job) {
+                    Ok(ok) => {
+                        succeeded += 1;
+                        total_bytes += ok.file_bytes;
+                    }
+                    Err(e) => {
+                        tracing::error!(photo_id = job.photo_id, error = %e, "Batch item failed");
+                        failed += 1;
+                    }
+                }
+            }
+
+            let mb = total_bytes as f64 / (1024.0 * 1024.0);
+            let msg = if cancelled {
                 format!(
-                    "Exported {} ({}×{}, {} KB via {})",
-                    res.output_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("file"),
-                    res.width,
-                    res.height,
-                    kb,
-                    res.source_used
+                    "Batch export cancelled: {succeeded}/{total} exported ({mb:.1} MB), {failed} failed"
                 )
-            });
-            let _ = tx.send(outcome.map_err(|e| format!("{e:#}")));
+            } else if failed > 0 {
+                format!("Batch export finished: {succeeded} exported ({mb:.1} MB), {failed} failed")
+            } else {
+                format!("Batch exported {succeeded} photos ({mb:.1} MB)")
+            };
+            let _ = tx.send(ExportWorkerMsg::Finished(Ok(msg)));
             ctx_clone.request_repaint();
         });
-        self.export_rx = Some(rx);
+
+        self.active_export = Some(ActiveExportJob {
+            rx,
+            cancel_flag,
+            progress: BatchExportProgress {
+                completed: 0,
+                total,
+                current_name: first_name,
+            },
+        });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_clipboard_copy(
         &mut self,
         photo_id: i64,
         extension_upper: String,
         fallback_orientation: LrOrientation,
         original_path: Option<PathBuf>,
+        smart_preview_path: Option<PathBuf>,
         source: ExportSource,
         max_edge: Option<u32>,
         ctx: &egui::Context,
@@ -197,27 +357,41 @@ impl LightroomLightApp {
             .catalog
             .as_ref()
             .and_then(|c| c.preview_index.clone());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
+
         thread::spawn(move || {
             let outcome = copy_photo_to_clipboard(
                 photo_id,
                 &extension_upper,
                 fallback_orientation,
                 original_path.as_deref(),
+                smart_preview_path.as_deref(),
                 preview_index.as_deref(),
                 source,
                 max_edge,
             )
             .map(|(w, h, src)| format!("Copied to clipboard ({w}×{h} via {src})"));
-            let _ = tx.send(outcome.map_err(|e| format!("{e:#}")));
+            let _ = tx.send(ExportWorkerMsg::Finished(
+                outcome.map_err(|e| format!("{e:#}")),
+            ));
             ctx_clone.request_repaint();
         });
-        self.export_rx = Some(rx);
+
+        self.active_export = Some(ActiveExportJob {
+            rx,
+            cancel_flag,
+            progress: BatchExportProgress {
+                completed: 0,
+                total: 1,
+                current_name: "Clipboard".into(),
+            },
+        });
     }
 
     fn trigger_quick_copy_selected(&mut self, ctx: &egui::Context) {
-        if self.export_rx.is_some() {
+        if self.active_export.is_some() {
             return;
         }
         let Some(cat) = &self.catalog else {
@@ -231,15 +405,42 @@ impl LightroomLightApp {
         let ext_upper = cat.sym(photo.extension_upper).to_string();
         let fallback_orientation = LrOrientation::from_code(cat.sym(photo.orientation));
         let original_path = cat.resolve_original_path(photo, &self.config.path_remapper);
+        let smart_preview_path = cat.resolve_smart_preview_path(photo);
         self.start_clipboard_copy(
             photo_id,
             ext_upper,
             fallback_orientation,
             original_path,
+            smart_preview_path,
             ExportSource::LightroomPreview,
             Some(2048),
             ctx,
         );
+    }
+
+    fn reveal_or_quicklook_selected(&mut self, quicklook: bool) {
+        let Some(cat) = &self.catalog else {
+            return;
+        };
+        let Some(idx) = self.selected_photo_idx() else {
+            return;
+        };
+        let photo = &cat.photos[idx];
+        if let Some(orig) = cat.resolve_original_path(photo, &self.config.path_remapper) {
+            if orig.is_file() {
+                if quicklook {
+                    crate::platform::quicklook_file(&orig);
+                } else {
+                    crate::platform::reveal_in_finder(&orig);
+                }
+                return;
+            }
+        }
+        self.toast_message = Some((
+            "Original file is offline/unmounted — remap root folder in sidebar first.".into(),
+            true,
+            Instant::now(),
+        ));
     }
 
     fn start_loading_catalog(&mut self, path: PathBuf, mode: OpenMode, ctx: &egui::Context) {
@@ -306,6 +507,9 @@ impl LightroomLightApp {
                     self.error_message = None;
                     self.filter_state.reset_all();
                     self.selected_pos = None;
+                    self.selected_positions.clear();
+                    self.anchor_pos = None;
+                    self.schema_dialog.report = None;
                     self.view_mode = ViewMode::Grid;
                     self.recompute_filter();
                 }
@@ -321,6 +525,8 @@ impl LightroomLightApp {
         let Some(cat) = &self.catalog else {
             self.filtered_indices.clear();
             self.selected_pos = None;
+            self.selected_positions.clear();
+            self.anchor_pos = None;
             return;
         };
         let pipeline = self.filter_state.build_pipeline();
@@ -329,14 +535,23 @@ impl LightroomLightApp {
             keywords: &cat.keywords,
         };
         self.filtered_indices = pipeline.filter_indices(&cat.photos, &ctx);
-        if self.filtered_indices.is_empty() {
+        let len = self.filtered_indices.len();
+        self.selected_positions.retain(|&p| p < len);
+
+        if len == 0 {
             self.selected_pos = None;
-            if self.view_mode == ViewMode::Loupe {
+            self.anchor_pos = None;
+            if matches!(self.view_mode, ViewMode::Loupe | ViewMode::Compare) {
                 self.view_mode = ViewMode::Grid;
             }
-        } else if let Some(pos) = self.selected_pos {
-            if pos >= self.filtered_indices.len() {
-                self.selected_pos = Some(self.filtered_indices.len() - 1);
+        } else {
+            if let Some(pos) = self.selected_pos {
+                if pos >= len {
+                    self.set_single_selection(len - 1);
+                }
+            }
+            if len < 2 && self.view_mode == ViewMode::Compare {
+                self.view_mode = ViewMode::Grid;
             }
         }
     }
@@ -347,12 +562,31 @@ impl LightroomLightApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        if self.filtered_indices.is_empty() || ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
 
-        // Global shortcuts when a photo is selected: ⌘E (Export) and ⌘C (Copy image)
-        if self.selected_pos.is_some() {
+        // ⌘, opens Preferences anywhere
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) {
+            self.preferences_dialog.open_and_refresh();
+            return;
+        }
+
+        if self.export_dialog.open || self.preferences_dialog.open || self.schema_dialog.open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.export_dialog.open = false;
+                self.preferences_dialog.open = false;
+                self.schema_dialog.open = false;
+            }
+            return;
+        }
+
+        if self.filtered_indices.is_empty() {
+            return;
+        }
+
+        // Global shortcuts when photo(s) selected
+        if self.selected_pos.is_some() || !self.selected_positions.is_empty() {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) {
                 self.export_dialog.open = true;
                 return;
@@ -361,11 +595,21 @@ impl LightroomLightApp {
                 self.trigger_quick_copy_selected(ctx);
                 return;
             }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
+                self.reveal_or_quicklook_selected(true);
+                return;
+            }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+                self.reveal_or_quicklook_selected(false);
+                return;
+            }
         }
 
-        if self.export_dialog.open {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.export_dialog.open = false;
+        // ⌘A selects all filtered photos
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+            self.selected_positions = (0..self.filtered_indices.len()).collect();
+            if self.selected_pos.is_none() {
+                self.selected_pos = Some(0);
             }
             return;
         }
@@ -377,45 +621,87 @@ impl LightroomLightApp {
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::G)) {
                     self.view_mode = ViewMode::Grid;
                 } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| (p + 1).min(max_idx)));
+                    let next = self.selected_pos.map_or(0, |p| (p + 1).min(max_idx));
+                    self.set_single_selection(next);
                 } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| p.saturating_sub(1)));
+                    let prev = self.selected_pos.map_or(0, |p| p.saturating_sub(1));
+                    self.set_single_selection(prev);
                 } else if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
                     self.loupe_state.zoom_1_to_1 = !self.loupe_state.zoom_1_to_1;
                     self.loupe_state.pan_offset = egui::Vec2::ZERO;
+                } else if ctx.input(|i| i.key_pressed(egui::Key::C)) {
+                    self.enter_compare_mode();
+                }
+            }
+            ViewMode::Compare => {
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::G)) {
+                    self.view_mode = ViewMode::Grid;
+                } else if ctx.input(|i| i.key_pressed(egui::Key::X)) {
+                    std::mem::swap(
+                        &mut self.compare_state.left_pos,
+                        &mut self.compare_state.right_pos,
+                    );
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    self.compare_state.right_pos = (self.compare_state.right_pos + 1).min(max_idx);
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    self.compare_state.right_pos = self.compare_state.right_pos.saturating_sub(1);
+                } else if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+                    self.compare_state.zoom_1_to_1 = !self.compare_state.zoom_1_to_1;
+                    self.compare_state.left_pan = egui::Vec2::ZERO;
+                    self.compare_state.right_pan = egui::Vec2::ZERO;
                 }
             }
             ViewMode::Grid => {
                 let cols = self.grid_columns.max(1);
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| (p + 1).min(max_idx)));
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    && self.selected_positions.len() > 1
+                {
+                    if let Some(p) = self.selected_pos {
+                        self.set_single_selection(p);
+                    }
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    let next = self.selected_pos.map_or(0, |p| (p + 1).min(max_idx));
+                    self.set_single_selection(next);
                 } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| p.saturating_sub(1)));
+                    let prev = self.selected_pos.map_or(0, |p| p.saturating_sub(1));
+                    self.set_single_selection(prev);
                 } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                    self.selected_pos =
-                        Some(self.selected_pos.map_or(0, |p| (p + cols).min(max_idx)));
+                    let next = self.selected_pos.map_or(0, |p| (p + cols).min(max_idx));
+                    self.set_single_selection(next);
                 } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                    self.selected_pos =
-                        Some(self.selected_pos.map_or(0, |p| p.saturating_sub(cols)));
+                    let prev = self.selected_pos.map_or(0, |p| p.saturating_sub(cols));
+                    self.set_single_selection(prev);
+                } else if ctx.input(|i| i.key_pressed(egui::Key::C)) {
+                    self.enter_compare_mode();
                 } else if ctx.input(|i| {
                     i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
                 }) {
                     if self.selected_pos.is_none() {
-                        self.selected_pos = Some(0);
+                        self.set_single_selection(0);
                     }
                     self.view_mode = ViewMode::Loupe;
                 }
             }
             ViewMode::List => {
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| (p + 1).min(max_idx)));
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    && self.selected_positions.len() > 1
+                {
+                    if let Some(p) = self.selected_pos {
+                        self.set_single_selection(p);
+                    }
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    let next = self.selected_pos.map_or(0, |p| (p + 1).min(max_idx));
+                    self.set_single_selection(next);
                 } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| p.saturating_sub(1)));
+                    let prev = self.selected_pos.map_or(0, |p| p.saturating_sub(1));
+                    self.set_single_selection(prev);
+                } else if ctx.input(|i| i.key_pressed(egui::Key::C)) {
+                    self.enter_compare_mode();
                 } else if ctx.input(|i| {
                     i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
                 }) {
                     if self.selected_pos.is_none() {
-                        self.selected_pos = Some(0);
+                        self.set_single_selection(0);
                     }
                     self.view_mode = ViewMode::Loupe;
                 }
@@ -486,7 +772,7 @@ impl eframe::App for LightroomLightApp {
                         pending_open = Some((source.clone(), OpenMode::Auto));
                     }
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Force Cache Copy"))
+                        .add_enabled(!busy, egui::Button::new("Cache Copy"))
                         .on_hover_text("Copy catalog into local cache even if mounted locally")
                         .clicked()
                     {
@@ -501,29 +787,49 @@ impl eframe::App for LightroomLightApp {
                         .clicked()
                     {
                         if self.selected_pos.is_none() && !self.filtered_indices.is_empty() {
-                            self.selected_pos = Some(0);
+                            self.set_single_selection(0);
                         }
                         if self.selected_pos.is_some() {
                             self.view_mode = ViewMode::Loupe;
                         }
                     }
+                    if ui
+                        .add_enabled(
+                            self.filtered_indices.len() >= 2,
+                            egui::Button::selectable(
+                                self.view_mode == ViewMode::Compare,
+                                "Compare (C)",
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.enter_compare_mode();
+                    }
 
                     if self.view_mode == ViewMode::Grid {
                         ui.separator();
                         ui.label("Size:");
-                        ui.spacing_mut().slider_width = 90.0;
+                        ui.spacing_mut().slider_width = 85.0;
                         ui.add(
                             egui::Slider::new(&mut self.thumb_size, 110.0..=300.0)
                                 .show_value(false),
                         );
                     }
 
-                    let has_sel = self.selected_pos.is_some();
-                    let export_busy = self.export_rx.is_some();
+                    let sel_count = self.selected_photo_indices().len();
+                    let has_sel = sel_count > 0;
+                    let export_busy = self.active_export.is_some();
                     ui.separator();
+                    let export_label = if sel_count > 1 {
+                        format!("Export ({sel_count})… (⌘E)")
+                    } else {
+                        "Export… (⌘E)".to_string()
+                    };
                     if ui
-                        .add_enabled(has_sel && !export_busy, egui::Button::new("Export… (⌘E)"))
-                        .on_hover_text("Export selected photo (JPEG/PNG with HEIC/DNG/NEF conversion)")
+                        .add_enabled(has_sel && !export_busy, egui::Button::new(export_label))
+                        .on_hover_text(
+                            "Export selected photo(s) with HEIC/DNG/NEF conversion, EXIF & sRGB options",
+                        )
                         .clicked()
                     {
                         self.export_dialog.open = true;
@@ -540,24 +846,39 @@ impl eframe::App for LightroomLightApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.toggle_value(&mut self.show_inspector, "Inspector");
                     if ui
-                        .button("Open Log")
-                        .on_hover_text(format!(
-                            "Open debug log: {}",
-                            crate::logging::log_file_path().display()
-                        ))
+                        .button("Prefs")
+                        .on_hover_text("Preferences: Theme, Cache Limit & Clear Cache (⌘,)")
                         .clicked()
                     {
-                        let _ = std::process::Command::new("/usr/bin/open")
-                            .arg(crate::logging::log_file_path())
-                            .spawn();
+                        self.preferences_dialog.open_and_refresh();
+                    }
+                    if let Some(cat_path) = self.catalog.as_ref().map(|c| c.opened_path.clone()) {
+                        if ui
+                            .button("Schema")
+                            .on_hover_text("In-App Schema Compatibility Report")
+                            .clicked()
+                        {
+                            self.schema_dialog
+                                .open_for_catalog(&cat_path, &self.profile);
+                        }
                     }
                 });
             });
 
             ui.separator();
 
-            if show_filter_bar(ui, self.catalog.as_ref(), &mut self.filter_state) {
+            let fb_action = show_filter_bar(
+                ui,
+                self.catalog.as_ref(),
+                &mut self.filter_state,
+                &mut self.filter_bar_ui,
+                &mut self.config.filter_presets,
+            );
+            if fb_action.filter_changed {
                 filter_changed = true;
+            }
+            if fb_action.presets_changed {
+                self.config.save();
             }
         });
 
@@ -567,14 +888,19 @@ impl eframe::App for LightroomLightApp {
                 if let Some(job) = &self.loading {
                     ui.spinner();
                     ui.label(&job.status_text);
-                } else if self.export_rx.is_some() {
+                } else if let Some(exp) = &self.active_export {
                     ui.spinner();
-                    ui.label("Exporting / converting photo…");
+                    ui.label(format!(
+                        "Exporting {} / {} — {}…",
+                        exp.progress.completed + 1,
+                        exp.progress.total,
+                        exp.progress.current_name
+                    ));
                 } else if let Some((msg, is_err, _)) = &self.toast_message {
                     let color = if *is_err {
                         egui::Color32::LIGHT_RED
                     } else {
-                        egui::Color32::from_rgb(120, 215, 140)
+                        egui::Color32::from_rgb(100, 195, 120)
                     };
                     ui.colored_label(color, msg);
                 } else if let Some(cat) = &self.catalog {
@@ -583,6 +909,7 @@ impl eframe::App for LightroomLightApp {
                         SidebarScope::FolderBranch { label, .. } => format!("Folder: {label}"),
                         SidebarScope::Collection { label, .. } => format!("Collection: {label}"),
                         SidebarScope::DatePrefix { label, .. } => format!("Date: {label}"),
+                        SidebarScope::KeywordBranch { label, .. } => format!("Keyword: {label}"),
                     };
                     let mode_tag = if cat.via_local_cache {
                         "CACHED"
@@ -591,12 +918,25 @@ impl eframe::App for LightroomLightApp {
                     };
                     let preview_tag = match &self.previews {
                         Some(pm) if pm.has_preview_index() => {
-                            format!("Previews.lrdata: {} indexed", pm.preview_index_count())
+                            let sp = if cat.smart_previews_dir.is_some() {
+                                " + Smart Previews"
+                            } else {
+                                ""
+                            };
+                            format!("Previews: {} indexed{sp}", pm.preview_index_count())
                         }
-                        _ => "No Previews.lrdata (using originals if mounted)".to_string(),
+                        _ if cat.smart_previews_dir.is_some() => {
+                            "Smart Previews.lrdata available".to_string()
+                        }
+                        _ => "No Previews.lrdata".to_string(),
+                    };
+                    let sel_tag = if self.selected_positions.len() > 1 {
+                        format!("  |  {} selected", self.selected_positions.len())
+                    } else {
+                        String::new()
                     };
                     ui.label(format!(
-                        "{}  |  LrC DB v{}  |  {}  |  Showing {} of {}  |  {}  |  {}",
+                        "{}  |  LrC DB v{}  |  {}  |  Showing {} of {}{}  |  {}  |  {}",
                         cat.source_path
                             .file_name()
                             .and_then(|s| s.to_str())
@@ -605,6 +945,7 @@ impl eframe::App for LightroomLightApp {
                         scope_label,
                         self.filtered_indices.len(),
                         cat.stats.photo_count,
+                        sel_tag,
                         preview_tag,
                         mode_tag,
                     ));
@@ -614,9 +955,9 @@ impl eframe::App for LightroomLightApp {
             });
         });
 
-        // Left sidebar (Folders / Collections / Dates)
+        // Left sidebar (Folders / Collections / Dates / Keywords)
         egui::Panel::left("sidebar")
-            .default_size(270.0)
+            .default_size(275.0)
             .resizable(true)
             .show(ui, |ui| {
                 let action = show_sidebar(
@@ -653,10 +994,15 @@ impl eframe::App for LightroomLightApp {
         // Right metadata inspector
         if self.show_inspector {
             egui::Panel::right("inspector")
-                .default_size(280.0)
+                .default_size(285.0)
                 .resizable(true)
                 .show(ui, |ui| {
-                    show_inspector(ui, self.catalog.as_ref(), self.selected_photo_idx());
+                    show_inspector(
+                        ui,
+                        self.catalog.as_ref(),
+                        self.selected_photo_idx(),
+                        &self.config.path_remapper,
+                    );
                 });
         }
 
@@ -708,6 +1054,8 @@ impl eframe::App for LightroomLightApp {
                             cat,
                             &self.filtered_indices,
                             &mut self.selected_pos,
+                            &mut self.selected_positions,
+                            &mut self.anchor_pos,
                             self.thumb_size,
                             &self.config.path_remapper,
                             previews,
@@ -731,11 +1079,13 @@ impl eframe::App for LightroomLightApp {
                         );
                         if action.exit_to_grid {
                             self.view_mode = ViewMode::Grid;
+                        } else if let Some(target) = action.jump_to_pos {
+                            self.set_single_selection(target);
                         } else if action.step_delta != 0 {
                             let next = (pos as isize + action.step_delta)
                                 .clamp(0, (self.filtered_indices.len() - 1) as isize)
                                 as usize;
-                            self.selected_pos = Some(next);
+                            self.set_single_selection(next);
                         }
                         if action.open_export {
                             self.export_dialog.open = true;
@@ -743,17 +1093,38 @@ impl eframe::App for LightroomLightApp {
                         if action.copy_clipboard {
                             pending_quick_copy = true;
                         }
+                        if action.open_compare {
+                            self.enter_compare_mode();
+                        }
+                    }
+                    ViewMode::Compare => {
+                        let action = show_compare_view(
+                            ui,
+                            cat,
+                            &self.filtered_indices,
+                            &mut self.compare_state,
+                            &self.config.path_remapper,
+                            previews,
+                        );
+                        if action.exit_to_grid {
+                            self.view_mode = ViewMode::Grid;
+                        }
+                        if let Some(p) = action.select_primary_pos {
+                            self.set_single_selection(p);
+                        }
                     }
                     ViewMode::List => {
                         let row_height = 24.0;
                         let total_rows = self.filtered_indices.len();
+                        let mut list_click: Option<(usize, egui::Modifiers, bool)> = None;
                         egui::ScrollArea::vertical()
                             .id_salt("photo_list_scroll")
                             .show_rows(ui, row_height, total_rows, |ui, range| {
                                 for pos in range {
                                     let photo_idx = self.filtered_indices[pos];
                                     let photo = &cat.photos[photo_idx];
-                                    let selected = self.selected_pos == Some(pos);
+                                    let selected = self.selected_pos == Some(pos)
+                                        || self.selected_positions.contains(&pos);
 
                                     let ext = cat.sym(photo.extension_upper);
                                     let cam = cat.sym(photo.exif.camera_model);
@@ -786,15 +1157,52 @@ impl eframe::App for LightroomLightApp {
                                         selected,
                                         egui::RichText::new(line).monospace(),
                                     );
-                                    if resp.clicked() {
-                                        self.selected_pos = Some(pos);
-                                    }
                                     if resp.double_clicked() {
-                                        self.selected_pos = Some(pos);
-                                        self.view_mode = ViewMode::Loupe;
+                                        let mods = ui.ctx().input(|i| i.modifiers);
+                                        list_click = Some((pos, mods, true));
+                                    } else if resp.clicked() {
+                                        let mods = ui.ctx().input(|i| i.modifiers);
+                                        list_click = Some((pos, mods, false));
                                     }
                                 }
                             });
+                        if let Some((pos, mods, dbl)) = list_click {
+                            if dbl {
+                                self.selected_pos = Some(pos);
+                                self.selected_positions.clear();
+                                self.selected_positions.insert(pos);
+                                self.anchor_pos = Some(pos);
+                                self.view_mode = ViewMode::Loupe;
+                            } else if mods.shift {
+                                let anchor =
+                                    self.anchor_pos.or(self.selected_pos).unwrap_or(pos);
+                                if !mods.command {
+                                    self.selected_positions.clear();
+                                }
+                                for p in anchor.min(pos)..=anchor.max(pos) {
+                                    self.selected_positions.insert(p);
+                                }
+                                self.selected_pos = Some(pos);
+                                self.anchor_pos = Some(anchor);
+                            } else if mods.command {
+                                if self.selected_positions.contains(&pos) {
+                                    self.selected_positions.remove(&pos);
+                                    if self.selected_pos == Some(pos) {
+                                        self.selected_pos =
+                                            self.selected_positions.iter().next_back().copied();
+                                    }
+                                } else {
+                                    self.selected_positions.insert(pos);
+                                    self.selected_pos = Some(pos);
+                                }
+                                self.anchor_pos = Some(pos);
+                            } else {
+                                self.selected_pos = Some(pos);
+                                self.selected_positions.clear();
+                                self.selected_positions.insert(pos);
+                                self.anchor_pos = Some(pos);
+                            }
+                        }
                     }
                 }
             } else {
@@ -815,44 +1223,72 @@ impl eframe::App for LightroomLightApp {
             }
         });
 
-        // Modal Quick Export dialog
-        if let (Some(cat), Some(photo_idx)) = (&self.catalog, self.selected_photo_idx()) {
-            let cmd = show_export_dialog(
-                &ctx,
-                &mut self.export_dialog,
-                cat,
-                photo_idx,
-                &self.config.path_remapper,
-                self.export_rx.is_some(),
-            );
-            match cmd {
-                ExportDialogCommand::None => {}
-                ExportDialogCommand::DestinationChanged(dir) => {
-                    self.config.last_export_dir = Some(dir);
-                    self.config.save();
-                }
-                ExportDialogCommand::RunExport(job) => {
-                    self.start_export_job(job, &ctx);
-                }
-                ExportDialogCommand::CopyClipboard {
-                    photo_id,
-                    extension_upper,
-                    fallback_orientation,
-                    original_path,
-                    source,
-                    max_edge,
-                } => {
-                    self.start_clipboard_copy(
+        // Modal Quick / Batch Export dialog
+        let selected_indices = self.selected_photo_indices();
+        if let Some(cat) = &self.catalog {
+            if !selected_indices.is_empty() {
+                let progress_ref = self.active_export.as_ref().map(|e| &e.progress);
+                let cmd = show_export_dialog(
+                    &ctx,
+                    &mut self.export_dialog,
+                    cat,
+                    &selected_indices,
+                    &self.config.path_remapper,
+                    &mut self.config.export_presets,
+                    progress_ref,
+                );
+                match cmd {
+                    ExportDialogCommand::None => {}
+                    ExportDialogCommand::DestinationChanged(dir) => {
+                        self.config.last_export_dir = Some(dir);
+                        self.config.save();
+                    }
+                    ExportDialogCommand::PresetsChanged => {
+                        self.config.save();
+                    }
+                    ExportDialogCommand::RunBatchExport(jobs) => {
+                        self.start_batch_export(jobs, &ctx);
+                    }
+                    ExportDialogCommand::CancelBatchExport => {
+                        if let Some(active) = &self.active_export {
+                            active.cancel_flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    ExportDialogCommand::CopyClipboard {
                         photo_id,
                         extension_upper,
                         fallback_orientation,
                         original_path,
+                        smart_preview_path,
                         source,
                         max_edge,
-                        &ctx,
-                    );
+                    } => {
+                        self.start_clipboard_copy(
+                            photo_id,
+                            extension_upper,
+                            fallback_orientation,
+                            original_path,
+                            smart_preview_path,
+                            source,
+                            max_edge,
+                            &ctx,
+                        );
+                    }
                 }
             }
+        }
+
+        // Modal In-App Schema Compatibility Report
+        show_schema_dialog(&ctx, &mut self.schema_dialog);
+
+        // Modal Preferences Dialog (Theme, Cache Limit, Clear Cache)
+        let pref_action =
+            show_preferences_dialog(&ctx, &mut self.preferences_dialog, &mut self.config);
+        if pref_action.theme_changed {
+            apply_theme(&ctx, self.config.theme);
+        }
+        if pref_action.config_changed {
+            self.config.save();
         }
 
         if pending_quick_copy {
@@ -869,7 +1305,12 @@ impl eframe::App for LightroomLightApp {
     }
 }
 
-fn show_inspector(ui: &mut egui::Ui, catalog: Option<&CatalogData>, selected_idx: Option<usize>) {
+fn show_inspector(
+    ui: &mut egui::Ui,
+    catalog: Option<&CatalogData>,
+    selected_idx: Option<usize>,
+    remapper: &PathRemapper,
+) {
     ui.heading("Metadata");
     ui.separator();
 
@@ -881,10 +1322,44 @@ fn show_inspector(ui: &mut egui::Ui, catalog: Option<&CatalogData>, selected_idx
         return;
     };
 
+    let orig_path = cat.resolve_original_path(p, remapper);
+    let orig_exists = orig_path.as_ref().is_some_and(|path| path.is_file());
+    let has_smart = cat
+        .resolve_smart_preview_path(p)
+        .as_ref()
+        .is_some_and(|path| path.is_file());
+
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.strong(&p.filename);
         if !p.copy_name.is_empty() {
             ui.weak(format!("Virtual copy: {}", p.copy_name));
+        }
+
+        // Quick original file actions
+        if orig_exists {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("Finder (⌘R)")
+                    .on_hover_text("Reveal original file in Finder")
+                    .clicked()
+                {
+                    if let Some(path) = &orig_path {
+                        crate::platform::reveal_in_finder(path);
+                    }
+                }
+                if ui
+                    .small_button("QuickLook (⌘Y)")
+                    .on_hover_text("Open original file with macOS QuickLook")
+                    .clicked()
+                {
+                    if let Some(path) = &orig_path {
+                        crate::platform::quicklook_file(path);
+                    }
+                }
+            });
+        } else if has_smart {
+            ui.weak("Original offline · Smart Preview DNG available");
         }
 
         ui.add_space(6.0);
@@ -992,12 +1467,16 @@ fn show_inspector(ui: &mut egui::Ui, catalog: Option<&CatalogData>, selected_idx
             ui.separator();
             ui.strong(format!("Keywords ({})", p.keyword_ids.len()));
             ui.add_space(4.0);
+            let pill_bg = if ui.visuals().dark_mode {
+                egui::Color32::from_rgb(56, 56, 62)
+            } else {
+                egui::Color32::from_rgb(225, 228, 234)
+            };
             ui.horizontal_wrapped(|ui| {
                 for kw_id in &p.keyword_ids {
                     if let Some(kw) = cat.keywords.get(kw_id) {
                         ui.label(
-                            egui::RichText::new(format!(" {} ", kw.name))
-                                .background_color(egui::Color32::from_rgb(56, 56, 62)),
+                            egui::RichText::new(format!(" {} ", kw.name)).background_color(pill_bg),
                         );
                     }
                 }

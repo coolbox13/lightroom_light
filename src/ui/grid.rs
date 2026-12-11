@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use eframe::egui;
 
 use crate::catalog::models::{CatalogData, PickFlag};
@@ -10,13 +12,16 @@ pub struct GridAction {
     pub columns: usize,
 }
 
-/// Virtualized darkroom thumbnail grid.
+/// Virtualized thumbnail grid with multi-selection (Click, ⌘Click, ⇧Click).
 /// Renders only visible rows so even 269k+ photos scroll smoothly at low CPU/GPU usage.
+#[allow(clippy::too_many_arguments)]
 pub fn show_thumbnail_grid(
     ui: &mut egui::Ui,
     catalog: &CatalogData,
     filtered_indices: &[usize],
-    selected_pos: &mut Option<usize>,
+    primary_pos: &mut Option<usize>,
+    selected_positions: &mut BTreeSet<usize>,
+    anchor_pos: &mut Option<usize>,
     thumb_size: f32,
     remapper: &PathRemapper,
     previews: &mut PreviewManager,
@@ -32,6 +37,7 @@ pub fn show_thumbnail_grid(
     let total_rows = filtered_indices.len().div_ceil(cols);
 
     let mut open_loupe_pos = None;
+    let is_dark = ui.visuals().dark_mode;
 
     egui::ScrollArea::vertical()
         .id_salt("photo_grid_scroll")
@@ -45,7 +51,8 @@ pub fn show_thumbnail_grid(
                     for pos in start..end {
                         let photo_idx = filtered_indices[pos];
                         let photo = &catalog.photos[photo_idx];
-                        let is_selected = *selected_pos == Some(pos);
+                        let is_primary = *primary_pos == Some(pos);
+                        let is_selected = is_primary || selected_positions.contains(&pos);
 
                         let (card_rect, resp) = ui.allocate_exact_size(
                             egui::vec2(card_w, card_h),
@@ -53,48 +60,97 @@ pub fn show_thumbnail_grid(
                         );
 
                         if resp.clicked() {
-                            *selected_pos = Some(pos);
+                            let modifiers = ui.ctx().input(|i| i.modifiers);
+                            if modifiers.shift {
+                                let anchor = anchor_pos.or(*primary_pos).unwrap_or(pos);
+                                let lo = anchor.min(pos);
+                                let hi = anchor.max(pos);
+                                if !modifiers.command {
+                                    selected_positions.clear();
+                                }
+                                for p in lo..=hi {
+                                    selected_positions.insert(p);
+                                }
+                                *primary_pos = Some(pos);
+                                *anchor_pos = Some(anchor);
+                            } else if modifiers.command {
+                                if selected_positions.contains(&pos) {
+                                    selected_positions.remove(&pos);
+                                    if *primary_pos == Some(pos) {
+                                        *primary_pos = selected_positions.iter().next_back().copied();
+                                    }
+                                } else {
+                                    selected_positions.insert(pos);
+                                    *primary_pos = Some(pos);
+                                }
+                                *anchor_pos = Some(pos);
+                            } else {
+                                selected_positions.clear();
+                                selected_positions.insert(pos);
+                                *primary_pos = Some(pos);
+                                *anchor_pos = Some(pos);
+                            }
                         }
                         if resp.double_clicked() {
-                            *selected_pos = Some(pos);
+                            if !selected_positions.contains(&pos) {
+                                selected_positions.clear();
+                                selected_positions.insert(pos);
+                            }
+                            *primary_pos = Some(pos);
+                            *anchor_pos = Some(pos);
                             open_loupe_pos = Some(pos);
                         }
 
-                        // Card frame & selection border
+                        // Card frame & selection border (adapts cleanly to Darkroom or Light theme)
                         let bg = if is_selected {
-                            egui::Color32::from_rgb(58, 62, 72)
+                            if is_dark {
+                                egui::Color32::from_rgb(58, 64, 78)
+                            } else {
+                                egui::Color32::from_rgb(214, 229, 248)
+                            }
                         } else if resp.hovered() {
-                            egui::Color32::from_rgb(48, 48, 52)
-                        } else {
+                            if is_dark {
+                                egui::Color32::from_rgb(48, 48, 52)
+                            } else {
+                                egui::Color32::from_rgb(232, 234, 238)
+                            }
+                        } else if is_dark {
                             egui::Color32::from_rgb(40, 40, 44)
-                        };
-                        let border = if is_selected {
-                            egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 165, 255))
                         } else {
+                            egui::Color32::from_rgb(242, 243, 246)
+                        };
+
+                        let border = if is_primary {
+                            egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 165, 255))
+                        } else if is_selected {
+                            egui::Stroke::new(1.5, egui::Color32::from_rgb(125, 175, 235))
+                        } else if is_dark {
                             egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 56, 62))
+                        } else {
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(210, 212, 218))
                         };
 
                         let painter = ui.painter();
-                        painter.rect(
-                            card_rect,
-                            4.0,
-                            bg,
-                            border,
-                            egui::StrokeKind::Inside,
-                        );
+                        painter.rect(card_rect, 4.0, bg, border, egui::StrokeKind::Inside);
 
                         // Image area inside card
                         let img_area = egui::Rect::from_min_size(
                             card_rect.min + egui::vec2(card_padding, card_padding),
                             egui::vec2(thumb_size, thumb_size),
                         );
-                        painter.rect_filled(img_area, 2.0, egui::Color32::from_rgb(24, 24, 26));
+                        let img_bg = if is_dark {
+                            egui::Color32::from_rgb(24, 24, 26)
+                        } else {
+                            egui::Color32::from_rgb(220, 222, 226)
+                        };
+                        painter.rect_filled(img_area, 2.0, img_bg);
 
                         let ext = catalog.sym(photo.extension_upper);
                         let req = PreviewRequest {
                             photo_id: photo.id,
                             kind: PreviewKind::Thumbnail,
                             original_path: catalog.resolve_original_path(photo, remapper),
+                            smart_preview_path: catalog.resolve_smart_preview_path(photo),
                             extension_upper: ext.to_string(),
                             fallback_orientation: LrOrientation::from_code(
                                 catalog.sym(photo.orientation),
@@ -103,8 +159,11 @@ pub fn show_thumbnail_grid(
 
                         match previews.get_or_request(req) {
                             PreviewSlot::Ready(cached) => {
-                                let fit_rect =
-                                    fit_aspect_rect(img_area, cached.width as f32, cached.height as f32);
+                                let fit_rect = fit_aspect_rect(
+                                    img_area,
+                                    cached.width as f32,
+                                    cached.height as f32,
+                                );
                                 painter.image(
                                     cached.texture.id(),
                                     fit_rect,
@@ -137,7 +196,8 @@ pub fn show_thumbnail_grid(
 
                         // Format badge in top-right corner of image
                         if !ext.is_empty() {
-                            let badge_pos = egui::pos2(img_area.right() - 4.0, img_area.top() + 4.0);
+                            let badge_pos =
+                                egui::pos2(img_area.right() - 4.0, img_area.top() + 4.0);
                             let galley = painter.layout_no_wrap(
                                 ext.to_string(),
                                 egui::FontId::monospace(10.0),
@@ -192,12 +252,17 @@ pub fn show_thumbnail_grid(
                         let max_chars = ((thumb_size / 6.8) as usize).clamp(10, 28);
                         let short_name = truncate_middle(&photo.filename, max_chars);
 
+                        let title_color = if is_dark {
+                            egui::Color32::from_gray(215)
+                        } else {
+                            egui::Color32::from_gray(35)
+                        };
                         painter.text(
                             egui::pos2(img_area.left(), footer_top),
                             egui::Align2::LEFT_TOP,
                             short_name,
                             egui::FontId::proportional(11.0),
-                            egui::Color32::from_gray(215),
+                            title_color,
                         );
 
                         if !stars.is_empty() {
@@ -206,7 +271,7 @@ pub fn show_thumbnail_grid(
                                 egui::Align2::LEFT_TOP,
                                 stars,
                                 egui::FontId::proportional(10.0),
-                                egui::Color32::from_rgb(240, 198, 70),
+                                egui::Color32::from_rgb(225, 175, 45),
                             );
                         } else if !photo.capture_time.is_empty() {
                             let date_short = photo.capture_time.get(0..10).unwrap_or("");

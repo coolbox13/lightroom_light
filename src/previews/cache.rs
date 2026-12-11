@@ -34,6 +34,7 @@ pub struct PreviewRequest {
     pub photo_id: i64,
     pub kind: PreviewKind,
     pub original_path: Option<PathBuf>,
+    pub smart_preview_path: Option<PathBuf>,
     pub extension_upper: String,
     pub fallback_orientation: LrOrientation,
 }
@@ -408,6 +409,29 @@ fn decode_preview(
                         );
                     }
                 }
+            }
+        }
+    }
+
+    // Tier 1D: Smart Previews (`<Catalog> Smart Previews.lrdata` DNG fallback)
+    if let Some(sp_path) = &req.smart_preview_path {
+        if sp_path.is_file() {
+            if let Ok((img, _, already_oriented)) =
+                decode_original_file(sp_path, "DNG", max_decoded_dim)
+            {
+                let orientation = if already_oriented {
+                    LrOrientation::Normal
+                } else {
+                    req.fallback_orientation
+                };
+                return finalize_image(
+                    req.photo_id,
+                    req.kind,
+                    img,
+                    orientation,
+                    max_decoded_dim,
+                    "Smart Preview (DNG)".into(),
+                );
             }
         }
     }

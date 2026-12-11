@@ -83,7 +83,8 @@ SELECT
     exif.shutterSpeed,
     exif.isoSpeedRating,
     exif.gpsLatitude,
-    exif.gpsLongitude
+    exif.gpsLongitude,
+    COALESCE(f.id_global, '')
 FROM Adobe_images i
 JOIN AgLibraryFile f ON f.id_local = i.rootFile
 LEFT JOIN AgHarvestedExifMetadata exif ON exif.image = i.id_local

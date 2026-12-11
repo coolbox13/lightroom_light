@@ -46,3 +46,18 @@ fn run_osascript_path(script: &str) -> Option<PathBuf> {
         Some(PathBuf::from(path_str))
     }
 }
+
+/// Reveals a file or folder in macOS Finder (`open -R`).
+pub fn reveal_in_finder(path: &Path) {
+    let _ = Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
+}
+
+/// Opens macOS QuickLook preview window (`qlmanage -p`) for a file on disk.
+pub fn quicklook_file(path: &Path) {
+    let _ = Command::new("/usr/bin/qlmanage")
+        .arg("-p")
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}

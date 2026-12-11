@@ -77,4 +77,11 @@ Record of key decisions and their rationale so future changes stay consistent.
 - **Decision:** Open SQLite catalogs and `previews.db` via `file:...?mode=ro&immutable=1` whenever no non-empty `-wal` file is present, and fall back to standard `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` if an active WAL exists.
 - **Rationale:** Prevents SQLite from creating `-shm` shared-memory files alongside read-only/closed `.lrcat` catalogs or failing on read-only mounted volumes.
 
+## ADR-011: Pure-Rust JPEG EXIF APP1 Injection & macOS ColorSync sRGB Matching
+- **Date:** 2026-12-11
+- **Status:** Accepted
+- **Decision:** Re-inject core EXIF tags (`DateTimeOriginal`, `Model`, `LensModel`, `FocalLength`, `FNumber`, `ISO`, `GPS`) into exported JPEGs using a compact pure-Rust TIFF/EXIF APP1 encoder (`src/export/exif.rs`) instead of bundling `exiftool`, and perform optional sRGB ICC profile conversion via macOS built-in `/usr/bin/sips --matchTo "/System/Library/ColorSync/Profiles/sRGB Profile.icc"`.
+- **Rationale:** Keeps the binary tiny, zero-dependency, and 100% Catalina 10.15 compatible while restoring essential capture/camera/GPS metadata stripped from Lightroom's `Previews.lrdata` JPEGs.
+
+
 

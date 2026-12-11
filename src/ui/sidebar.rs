@@ -4,7 +4,7 @@ use eframe::egui;
 
 use crate::catalog::models::{CatalogData, CollectionKind};
 use crate::catalog::paths::PathRemapper;
-use crate::catalog::trees::{CollectionTreeNode, FolderTreeNode};
+use crate::catalog::trees::{CollectionTreeNode, FolderTreeNode, KeywordTreeNode};
 use crate::filters::{FilterState, SidebarScope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +12,7 @@ pub enum SidebarTab {
     Folders,
     Collections,
     Dates,
+    Keywords,
 }
 
 pub struct SidebarAction {
@@ -34,10 +35,11 @@ pub fn show_sidebar(
         clear_remap_requested: None,
     };
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.selectable_value(tab, SidebarTab::Folders, "Folders");
         ui.selectable_value(tab, SidebarTab::Collections, "Collections");
         ui.selectable_value(tab, SidebarTab::Dates, "Dates");
+        ui.selectable_value(tab, SidebarTab::Keywords, "Keywords");
     });
 
     ui.add_space(4.0);
@@ -70,7 +72,7 @@ pub fn show_sidebar(
     ui.separator();
 
     let Some(cat) = catalog else {
-        ui.weak("Open a .lrcat catalog to browse folders, collections, and dates.");
+        ui.weak("Open a .lrcat catalog to browse folders, collections, dates, and keywords.");
         return action;
     };
 
@@ -192,6 +194,15 @@ pub fn show_sidebar(
                         });
                 }
             }
+            SidebarTab::Keywords => {
+                if cat.keyword_tree.is_empty() {
+                    ui.weak("No keywords in this catalog.");
+                } else {
+                    for node in &cat.keyword_tree {
+                        render_keyword_node(ui, node, &needle, filter_state, &mut action);
+                    }
+                }
+            }
         });
 
     action
@@ -308,8 +319,9 @@ fn render_collection_node(
             ui.add_space(14.0);
             let is_smart = node.kind == CollectionKind::SmartCollection;
             if is_smart {
-                ui.weak(label)
-                    .on_hover_text("Smart collections evaluate dynamic Lightroom rules (not stored statically in AgLibraryCollectionImage).");
+                ui.weak(label).on_hover_text(
+                    "Smart collections evaluate dynamic Lightroom rules (not stored statically in AgLibraryCollectionImage).",
+                );
             } else if ui.selectable_label(selected, label).clicked() {
                 filter_state.scope = SidebarScope::Collection {
                     id: node.id,
@@ -342,6 +354,71 @@ fn render_collection_node(
         .body(|ui| {
             for child in &node.children {
                 render_collection_node(ui, child, catalog, needle, filter_state, action);
+            }
+        });
+}
+
+fn keyword_subtree_matches(node: &KeywordTreeNode, needle: &str) -> bool {
+    if needle.is_empty() || node.name.to_ascii_lowercase().contains(needle) {
+        return true;
+    }
+    node.children
+        .iter()
+        .any(|ch| keyword_subtree_matches(ch, needle))
+}
+
+fn render_keyword_node(
+    ui: &mut egui::Ui,
+    node: &KeywordTreeNode,
+    needle: &str,
+    filter_state: &mut FilterState,
+    action: &mut SidebarAction,
+) {
+    if !keyword_subtree_matches(node, needle) {
+        return;
+    }
+
+    let selected = matches!(
+        &filter_state.scope,
+        SidebarScope::KeywordBranch { id, .. } if *id == node.id
+    );
+    let label = format!("{} ({})", node.name, node.photo_count);
+
+    if node.children.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            if ui.selectable_label(selected, label).clicked() {
+                filter_state.scope = SidebarScope::KeywordBranch {
+                    id: node.id,
+                    label: node.name.clone(),
+                    keyword_ids: node.all_keyword_ids.clone(),
+                };
+                action.scope_changed = true;
+            }
+        });
+        return;
+    }
+
+    let id = ui.make_persistent_id(("keyword_node", node.id));
+    let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        !needle.is_empty(),
+    );
+    state
+        .show_header(ui, |ui| {
+            if ui.selectable_label(selected, label).clicked() {
+                filter_state.scope = SidebarScope::KeywordBranch {
+                    id: node.id,
+                    label: node.name.clone(),
+                    keyword_ids: node.all_keyword_ids.clone(),
+                };
+                action.scope_changed = true;
+            }
+        })
+        .body(|ui| {
+            for child in &node.children {
+                render_keyword_node(ui, child, needle, filter_state, action);
             }
         });
 }

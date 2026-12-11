@@ -1,6 +1,6 @@
 [package]
 name = "lightroom_light"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Lightweight, strictly read-only native macOS Lightroom Classic catalog browser and quick exporter (Catalina 10.15 + Apple Silicon)"
 license = "MIT"

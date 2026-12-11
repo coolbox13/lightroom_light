@@ -1,3 +1,5 @@
+pub mod exif;
+
 use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -9,15 +11,17 @@ use anyhow::{Context, Result, bail};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat};
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::catalog::open_readonly_direct;
+use crate::export::exif::{ExportExifMetadata, inject_exif_into_jpeg};
 use crate::previews::fallback::{extract_embedded_raw_jpeg, render_via_macos_sips};
 use crate::previews::index::{PreviewIndex, ResolvedPreviewFile};
 use crate::previews::lrprev::extract_jpeg_from_lrprev;
 use crate::previews::orientation::LrOrientation;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExportSource {
     /// Uses the highest-resolution rendered preview in `Previews.lrdata` (contains Lightroom edits,
     /// works even for newer HEIC/DNG/NEF formats without originals mounted).
@@ -26,7 +30,7 @@ pub enum ExportSource {
     OriginalFile,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExportFormat {
     Jpeg,
     Png,
@@ -41,7 +45,7 @@ impl ExportFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResizePreset {
     Original,
     Max2048,
@@ -69,18 +73,86 @@ impl ResizePreset {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ExportJob {
-    pub photo_id: i64,
-    pub base_name: String,
-    pub extension_upper: String,
-    pub fallback_orientation: LrOrientation,
-    pub original_path: Option<PathBuf>,
-    pub preview_index: Option<Arc<PreviewIndex>>,
+/// Reusable export preset persisted in `config.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportPreset {
+    pub name: String,
     pub source: ExportSource,
     pub format: ExportFormat,
     pub jpeg_quality: u8,
     pub resize: ResizePreset,
+    #[serde(default = "default_filename_template")]
+    pub filename_template: String,
+    #[serde(default = "default_true")]
+    pub inject_exif: bool,
+    #[serde(default)]
+    pub convert_srgb: bool,
+}
+
+fn default_filename_template() -> String {
+    "{orig_name}".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl ExportPreset {
+    pub fn builtins() -> Vec<Self> {
+        vec![
+            Self {
+                name: "WhatsApp / Email (1600px JPEG)".into(),
+                source: ExportSource::LightroomPreview,
+                format: ExportFormat::Jpeg,
+                jpeg_quality: 85,
+                resize: ResizePreset::Max1600,
+                filename_template: "{orig_name}".into(),
+                inject_exif: true,
+                convert_srgb: true,
+            },
+            Self {
+                name: "Full Preview (JPEG 90%)".into(),
+                source: ExportSource::LightroomPreview,
+                format: ExportFormat::Jpeg,
+                jpeg_quality: 90,
+                resize: ResizePreset::Original,
+                filename_template: "{date}_{orig_name}".into(),
+                inject_exif: true,
+                convert_srgb: false,
+            },
+            Self {
+                name: "Original to JPEG (2048px)".into(),
+                source: ExportSource::OriginalFile,
+                format: ExportFormat::Jpeg,
+                jpeg_quality: 92,
+                resize: ResizePreset::Max2048,
+                filename_template: "{orig_name}".into(),
+                inject_exif: true,
+                convert_srgb: true,
+            },
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportJob {
+    pub photo_id: i64,
+    pub base_name: String,
+    pub capture_time: String,
+    pub sequence_index: usize,
+    pub extension_upper: String,
+    pub fallback_orientation: LrOrientation,
+    pub original_path: Option<PathBuf>,
+    pub smart_preview_path: Option<PathBuf>,
+    pub preview_index: Option<Arc<PreviewIndex>>,
+    pub exif: ExportExifMetadata,
+    pub source: ExportSource,
+    pub format: ExportFormat,
+    pub jpeg_quality: u8,
+    pub resize: ResizePreset,
+    pub filename_template: String,
+    pub inject_exif: bool,
+    pub convert_srgb: bool,
     pub destination_dir: PathBuf,
     pub reveal_in_finder: bool,
 }
@@ -94,13 +166,42 @@ pub struct ExportSuccess {
     pub source_used: String,
 }
 
-/// Runs a photo export (with automatic HEIC/DNG/NEF conversion to JPEG or PNG).
+/// Expands simple export filename tokens: `{orig_name}`, `{date}`, `{year}`, `{month}`, `{seq}`.
+pub fn expand_filename_template(
+    template: &str,
+    orig_name: &str,
+    capture_time: &str,
+    seq: usize,
+) -> String {
+    let date = capture_time.get(0..10).unwrap_or("undated");
+    let year = capture_time.get(0..4).unwrap_or("0000");
+    let month = capture_time.get(5..7).unwrap_or("00");
+    let tpl = if template.trim().is_empty() {
+        "{orig_name}"
+    } else {
+        template.trim()
+    };
+    let expanded = tpl
+        .replace("{orig_name}", orig_name)
+        .replace("{date}", date)
+        .replace("{year}", year)
+        .replace("{month}", month)
+        .replace("{seq}", &format!("{seq:03}"));
+    if expanded.trim().is_empty() {
+        orig_name.to_string()
+    } else {
+        expanded
+    }
+}
+
+/// Runs a photo export (with automatic HEIC/DNG/NEF conversion, optional EXIF stamp & sRGB ICC match).
 pub fn export_photo(job: &ExportJob) -> Result<ExportSuccess> {
     let (mut img, source_used) = load_export_image(
         job.photo_id,
         &job.extension_upper,
         job.fallback_orientation,
         job.original_path.as_deref(),
+        job.smart_preview_path.as_deref(),
         job.preview_index.as_deref(),
         job.source,
         job.resize.max_long_edge(),
@@ -119,32 +220,62 @@ pub fn export_photo(job: &ExportJob) -> Result<ExportSuccess> {
         )
     })?;
 
+    let rendered_stem = expand_filename_template(
+        &job.filename_template,
+        &job.base_name,
+        &job.capture_time,
+        job.sequence_index,
+    );
     let output_path = unique_export_path(
         &job.destination_dir,
-        &job.base_name,
+        &rendered_stem,
         job.format.extension(),
     );
-
-    let file = File::create(&output_path)
-        .with_context(|| format!("Failed to create output file: {}", output_path.display()))?;
-    let mut writer = BufWriter::new(file);
 
     match job.format {
         ExportFormat::Jpeg => {
             let rgb = img.to_rgb8();
-            let mut encoder =
-                JpegEncoder::new_with_quality(&mut writer, job.jpeg_quality.clamp(50, 100));
-            encoder
-                .encode_image(&rgb)
-                .context("Failed to encode JPEG")?;
+            let mut jpeg_buf: Vec<u8> = Vec::new();
+            {
+                let mut encoder =
+                    JpegEncoder::new_with_quality(&mut jpeg_buf, job.jpeg_quality.clamp(50, 100));
+                encoder
+                    .encode_image(&rgb)
+                    .context("Failed to encode JPEG")?;
+            }
+            let final_bytes = if job.inject_exif {
+                inject_exif_into_jpeg(&jpeg_buf, &job.exif)
+            } else {
+                jpeg_buf
+            };
+            fs::write(&output_path, &final_bytes).with_context(|| {
+                format!("Failed to write output JPEG: {}", output_path.display())
+            })?;
         }
         ExportFormat::Png => {
+            let file = File::create(&output_path).with_context(|| {
+                format!("Failed to create output PNG: {}", output_path.display())
+            })?;
+            let mut writer = BufWriter::new(file);
             img.write_to(&mut writer, ImageFormat::Png)
                 .context("Failed to encode PNG")?;
         }
     }
 
-    drop(writer);
+    // Optional sRGB ICC profile tagging/matching via macOS ColorSync (`sips`)
+    if job.convert_srgb {
+        let srgb_profile = Path::new("/System/Library/ColorSync/Profiles/sRGB Profile.icc");
+        if srgb_profile.exists() {
+            let _ = Command::new("/usr/bin/sips")
+                .arg("--matchTo")
+                .arg(srgb_profile)
+                .arg(&output_path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
     let file_bytes = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
 
     info!(
@@ -153,6 +284,8 @@ pub fn export_photo(job: &ExportJob) -> Result<ExportSuccess> {
         height = img.height(),
         bytes = file_bytes,
         source = %source_used,
+        inject_exif = job.inject_exif,
+        srgb = job.convert_srgb,
         "Exported photo"
     );
 
@@ -172,13 +305,13 @@ pub fn export_photo(job: &ExportJob) -> Result<ExportSuccess> {
     })
 }
 
-/// Copies the photo (preferring the edited Lightroom Preview, falling back to Original)
-/// straight to the macOS clipboard for instant pasting into Mail/Messages/WhatsApp.
+/// Copies the photo straight to the macOS clipboard for instant pasting into Mail/Messages/WhatsApp.
 pub fn copy_photo_to_clipboard(
     photo_id: i64,
     extension_upper: &str,
     fallback_orientation: LrOrientation,
     original_path: Option<&Path>,
+    smart_preview_path: Option<&Path>,
     preview_index: Option<&PreviewIndex>,
     source: ExportSource,
     max_edge: Option<u32>,
@@ -188,6 +321,7 @@ pub fn copy_photo_to_clipboard(
         extension_upper,
         fallback_orientation,
         original_path,
+        smart_preview_path,
         preview_index,
         source,
         max_edge,
@@ -216,11 +350,13 @@ pub fn copy_photo_to_clipboard(
     Ok((width as u32, height as u32, source_used))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_export_image(
     photo_id: i64,
     extension_upper: &str,
     fallback_orientation: LrOrientation,
     original_path: Option<&Path>,
+    smart_preview_path: Option<&Path>,
     preview_index: Option<&PreviewIndex>,
     preferred_source: ExportSource,
     resize_hint: Option<u32>,
@@ -230,7 +366,15 @@ fn load_export_image(
             if let Ok(res) = load_largest_preview(photo_id, preview_index) {
                 return Ok(res);
             }
-            // Fall back to original if preview doesn't exist
+            if let Some(sp) = smart_preview_path {
+                if sp.is_file() {
+                    if let Ok(res) =
+                        load_original_for_export(sp, "DNG", fallback_orientation, resize_hint)
+                    {
+                        return Ok((res.0, "Smart Preview (DNG)".into()));
+                    }
+                }
+            }
             if let Some(orig) = original_path {
                 if orig.is_file() {
                     return load_original_for_export(
@@ -241,7 +385,7 @@ fn load_export_image(
                     );
                 }
             }
-            bail!("No Lightroom preview available and original file is offline/unmounted");
+            bail!("No Lightroom preview or Smart Preview available and original file is offline");
         }
         ExportSource::OriginalFile => {
             if let Some(orig) = original_path {
@@ -330,11 +474,12 @@ fn load_original_for_export(
             let max_dim = resize_hint.unwrap_or(8192);
             let bytes = render_via_macos_sips(orig_path, max_dim, 95)?;
             let img = image::load_from_memory(&bytes)?;
-            Ok((img, format!("Original converted via macOS ImageIO ({ext_upper})")))
+            Ok((
+                img,
+                format!("Original converted via macOS ImageIO ({ext_upper})"),
+            ))
         }
         "NEF" | "DNG" | "CR2" | "CR3" | "ARW" | "RAF" | "ORF" | "RW2" => {
-            // Try macOS ImageIO (sips) first for true RAW decode; fall back to embedded RAW JPEG
-            // when macOS Catalina's ImageIO doesn't support a newer camera sensor (e.g. Nikon Z8/Z9).
             let max_dim = resize_hint.unwrap_or(8192);
             if let Ok(bytes) = render_via_macos_sips(orig_path, max_dim, 95) {
                 if let Ok(img) = image::load_from_memory(&bytes) {
@@ -399,5 +544,17 @@ mod tests {
         assert_eq!(p1.file_name().unwrap(), "DSC_0001_1.jpg");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn expands_filename_templates() {
+        assert_eq!(
+            expand_filename_template("{date}_{orig_name}_{seq}", "DSC_1234", "2025-07-14T10:00:00", 3),
+            "2025-07-14_DSC_1234_003"
+        );
+        assert_eq!(
+            expand_filename_template("{year}-{month}_{orig_name}", "IMG_99", "2024-11-02T09:00:00", 1),
+            "2024-11_IMG_99"
+        );
     }
 }

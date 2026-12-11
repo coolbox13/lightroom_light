@@ -23,7 +23,9 @@ use crate::catalog::models::{
     PhotoRecord, PickFlag, RootFolder,
 };
 use crate::catalog::schema::SchemaProfile;
-use crate::catalog::trees::{build_collection_tree, build_date_tree, build_folder_tree};
+use crate::catalog::trees::{
+    build_collection_tree, build_date_tree, build_folder_tree, build_keyword_tree,
+};
 use crate::platform::is_network_volume;
 use crate::previews::index::PreviewIndex;
 
@@ -257,6 +259,7 @@ where
     let folder_tree = build_folder_tree(&root_folders, &folders, &photos);
     let collection_tree = build_collection_tree(&collections, &collection_images);
     let date_tree = build_date_tree(&photos);
+    let keyword_tree = build_keyword_tree(&keywords, &photos);
     debug!(
         elapsed_ms = t_trees.elapsed().as_millis() as u64,
         "Built sidebar trees"
@@ -264,6 +267,8 @@ where
 
     let mut format_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut camera_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lens_counts: BTreeMap<String, usize> = BTreeMap::new();
     for p in &photos {
         let ext = interner.resolve(p.extension_upper);
         if !ext.is_empty() {
@@ -272,6 +277,14 @@ where
         let lbl = interner.resolve(p.color_label);
         if !lbl.is_empty() {
             *label_counts.entry(lbl.to_string()).or_default() += 1;
+        }
+        let cam = interner.resolve(p.exif.camera_model);
+        if !cam.is_empty() {
+            *camera_counts.entry(cam.to_string()).or_default() += 1;
+        }
+        let lens = interner.resolve(p.exif.lens);
+        if !lens.is_empty() {
+            *lens_counts.entry(lens.to_string()).or_default() += 1;
         }
     }
 
@@ -284,10 +297,13 @@ where
         keyword_count: keywords.len(),
         format_counts,
         label_counts,
+        camera_counts,
+        lens_counts,
     };
 
     on_progress(LoadProgress::Stage("Indexing Previews.lrdata...".into()));
     let preview_index = PreviewIndex::discover_and_load(source_path).map(Arc::new);
+    let smart_previews_dir = find_smart_previews_dir(source_path);
 
     info!(
         total_ms = total_start.elapsed().as_millis() as u64,
@@ -295,6 +311,7 @@ where
         folders = stats.folder_count,
         collections = stats.collection_count,
         previews_indexed = preview_index.as_ref().map(|p| p.entries.len()).unwrap_or(0),
+        has_smart_previews = smart_previews_dir.is_some(),
         db_version = %db_version,
         "Catalog load complete"
     );
@@ -311,11 +328,13 @@ where
         folder_tree,
         collection_tree,
         date_tree,
+        keyword_tree,
         collection_images,
         keywords,
         photos,
         stats,
         preview_index,
+        smart_previews_dir,
     })
 }
 
@@ -455,11 +474,13 @@ fn load_photos(
         let iso_raw = col_opt_f64(row, 21);
         let gps_lat = col_opt_f64(row, 22);
         let gps_lon = col_opt_f64(row, 23);
+        let file_id_global = col_string(row, 24);
 
         out.push(PhotoRecord {
             id: col_i64(row, 0),
             id_global: col_string(row, 1),
             file_id: col_i64(row, 2),
+            file_id_global,
             folder_id: col_i64(row, 3),
             filename,
             extension_upper: ext_sym,
@@ -529,6 +550,17 @@ fn col_string(row: &Row<'_>, idx: usize) -> String {
         Ok(ValueRef::Integer(i)) => i.to_string(),
         Ok(ValueRef::Real(f)) => f.to_string(),
         _ => String::new(),
+    }
+}
+
+fn find_smart_previews_dir(catalog_path: &Path) -> Option<PathBuf> {
+    let parent = catalog_path.parent()?;
+    let stem = catalog_path.file_stem()?.to_str()?;
+    let candidate = parent.join(format!("{stem} Smart Previews.lrdata"));
+    if candidate.is_dir() {
+        Some(candidate)
+    } else {
+        None
     }
 }
 

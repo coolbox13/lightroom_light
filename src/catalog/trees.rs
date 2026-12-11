@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::catalog::models::{Collection, CollectionKind, Folder, PhotoRecord, RootFolder};
+use crate::catalog::models::{Collection, CollectionKind, Folder, Keyword, PhotoRecord, RootFolder};
 
 /// Hierarchical folder tree node built from `RootFolder` + `AgLibraryFolder.pathFromRoot`.
 #[derive(Debug, Clone)]
@@ -42,6 +42,16 @@ pub struct DateMonthNode {
     pub year_month: String,
     pub month_label: String,
     pub count: usize,
+}
+
+/// Hierarchical keyword tree node built from `AgLibraryKeyword.parent`.
+#[derive(Debug, Clone)]
+pub struct KeywordTreeNode {
+    pub id: i64,
+    pub name: String,
+    pub photo_count: usize,
+    pub all_keyword_ids: Vec<i64>,
+    pub children: Vec<KeywordTreeNode>,
 }
 
 pub fn build_folder_tree(
@@ -273,6 +283,60 @@ pub fn build_date_tree(photos: &[PhotoRecord]) -> Vec<DateYearNode> {
         .collect()
 }
 
+pub fn build_keyword_tree(
+    keywords: &HashMap<i64, Keyword>,
+    photos: &[PhotoRecord],
+) -> Vec<KeywordTreeNode> {
+    let mut direct_counts: HashMap<i64, usize> = HashMap::new();
+    for p in photos {
+        for &kw_id in &p.keyword_ids {
+            *direct_counts.entry(kw_id).or_default() += 1;
+        }
+    }
+
+    let mut by_parent: HashMap<Option<i64>, Vec<&Keyword>> = HashMap::new();
+    for kw in keywords.values() {
+        let parent = kw.parent_id.filter(|pid| keywords.contains_key(pid));
+        by_parent.entry(parent).or_default().push(kw);
+    }
+
+    build_keyword_children(None, &by_parent, &direct_counts)
+}
+
+fn build_keyword_children(
+    parent_id: Option<i64>,
+    by_parent: &HashMap<Option<i64>, Vec<&Keyword>>,
+    direct_counts: &HashMap<i64, usize>,
+) -> Vec<KeywordTreeNode> {
+    let Some(list) = by_parent.get(&parent_id) else {
+        return Vec::new();
+    };
+
+    let mut nodes: Vec<KeywordTreeNode> = list
+        .iter()
+        .map(|kw| {
+            let children = build_keyword_children(Some(kw.id), by_parent, direct_counts);
+            let direct = direct_counts.get(&kw.id).copied().unwrap_or(0);
+            let mut all_ids = vec![kw.id];
+            let mut total = direct;
+            for ch in &children {
+                all_ids.extend_from_slice(&ch.all_keyword_ids);
+                total += ch.photo_count;
+            }
+            KeywordTreeNode {
+                id: kw.id,
+                name: kw.name.clone(),
+                photo_count: total,
+                all_keyword_ids: all_ids,
+                children,
+            }
+        })
+        .collect();
+
+    nodes.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    nodes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +348,7 @@ mod tests {
             id,
             id_global: format!("g-{id}"),
             file_id: id,
+            file_id_global: format!("fg-{id}"),
             folder_id,
             filename: format!("IMG_{id}.NEF"),
             extension_upper: Sym::EMPTY,

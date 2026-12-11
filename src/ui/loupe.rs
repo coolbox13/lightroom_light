@@ -9,6 +9,7 @@ use crate::ui::grid::fit_aspect_rect;
 pub struct LoupeState {
     pub zoom_1_to_1: bool,
     pub pan_offset: egui::Vec2,
+    pub show_filmstrip: bool,
     last_photo_id: Option<i64>,
 }
 
@@ -17,6 +18,7 @@ impl Default for LoupeState {
         Self {
             zoom_1_to_1: false,
             pan_offset: egui::Vec2::ZERO,
+            show_filmstrip: true,
             last_photo_id: None,
         }
     }
@@ -25,8 +27,10 @@ impl Default for LoupeState {
 pub struct LoupeAction {
     pub exit_to_grid: bool,
     pub step_delta: isize,
+    pub jump_to_pos: Option<usize>,
     pub open_export: bool,
     pub copy_clipboard: bool,
+    pub open_compare: bool,
 }
 
 pub fn show_loupe_view(
@@ -41,8 +45,10 @@ pub fn show_loupe_view(
     let mut action = LoupeAction {
         exit_to_grid: false,
         step_delta: 0,
+        jump_to_pos: None,
         open_export: false,
         copy_clipboard: false,
+        open_compare: false,
     };
 
     let Some(&photo_idx) = filtered_indices.get(selected_pos) else {
@@ -70,14 +76,18 @@ pub fn show_loupe_view(
             photo_id: n_photo.id,
             kind: PreviewKind::Loupe,
             original_path: catalog.resolve_original_path(n_photo, remapper),
+            smart_preview_path: catalog.resolve_smart_preview_path(n_photo),
             extension_upper: catalog.sym(n_photo.extension_upper).to_string(),
             fallback_orientation: LrOrientation::from_code(catalog.sym(n_photo.orientation)),
         });
     }
 
+    let orig_path = catalog.resolve_original_path(photo, remapper);
+    let orig_exists = orig_path.as_ref().is_some_and(|p| p.is_file());
+
     // Top Loupe control strip
     ui.horizontal(|ui| {
-        if ui.button("← Back to Grid (Esc)").clicked() {
+        if ui.button("← Grid (Esc)").clicked() {
             action.exit_to_grid = true;
         }
         ui.separator();
@@ -107,6 +117,10 @@ pub fn show_loupe_view(
             loupe.zoom_1_to_1 = !loupe.zoom_1_to_1;
             loupe.pan_offset = egui::Vec2::ZERO;
         }
+        ui.toggle_value(&mut loupe.show_filmstrip, "Filmstrip");
+        if filtered_indices.len() >= 2 && ui.button("Compare (C)").clicked() {
+            action.open_compare = true;
+        }
 
         ui.separator();
         ui.strong(&photo.filename);
@@ -122,14 +136,38 @@ pub fn show_loupe_view(
             {
                 action.copy_clipboard = true;
             }
+            if orig_exists {
+                if ui
+                    .button("QuickLook (⌘Y)")
+                    .on_hover_text("Open original file in macOS QuickLook")
+                    .clicked()
+                {
+                    if let Some(p) = &orig_path {
+                        crate::platform::quicklook_file(p);
+                    }
+                }
+                if ui
+                    .button("Finder (⌘R)")
+                    .on_hover_text("Reveal original file in Finder")
+                    .clicked()
+                {
+                    if let Some(p) = &orig_path {
+                        crate::platform::reveal_in_finder(p);
+                    }
+                }
+            }
         });
     });
     ui.separator();
 
-    // Reserve bottom caption strip height
-    let caption_h = 26.0;
+    // Reserve bottom caption strip + optional filmstrip bar height
+    let caption_h = 24.0;
+    let filmstrip_h = if loupe.show_filmstrip { 84.0 } else { 0.0 };
     let avail = ui.available_size();
-    let canvas_size = egui::vec2(avail.x, (avail.y - caption_h - 6.0).max(120.0));
+    let canvas_size = egui::vec2(
+        avail.x,
+        (avail.y - caption_h - filmstrip_h - 10.0).max(120.0),
+    );
     let (canvas_rect, resp) = ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
 
     if resp.double_clicked() {
@@ -141,13 +179,19 @@ pub fn show_loupe_view(
     }
 
     let painter = ui.painter_at(canvas_rect);
-    painter.rect_filled(canvas_rect, 2.0, egui::Color32::from_rgb(18, 18, 20));
+    let canvas_bg = if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(18, 18, 20)
+    } else {
+        egui::Color32::from_rgb(230, 232, 236)
+    };
+    painter.rect_filled(canvas_rect, 2.0, canvas_bg);
 
     let ext = catalog.sym(photo.extension_upper);
     let req = PreviewRequest {
         photo_id: photo.id,
         kind: PreviewKind::Loupe,
-        original_path: catalog.resolve_original_path(photo, remapper),
+        original_path: orig_path.clone(),
+        smart_preview_path: catalog.resolve_smart_preview_path(photo),
         extension_upper: ext.to_string(),
         fallback_orientation: LrOrientation::from_code(catalog.sym(photo.orientation)),
     };
@@ -176,11 +220,11 @@ pub fn show_loupe_view(
             )
         }
         PreviewSlot::Loading => {
-            // While full Loupe loads, show cached thumbnail stretched smoothly if available!
             let thumb_req = PreviewRequest {
                 photo_id: photo.id,
                 kind: PreviewKind::Thumbnail,
                 original_path: None,
+                smart_preview_path: None,
                 extension_upper: ext.to_string(),
                 fallback_orientation: LrOrientation::from_code(catalog.sym(photo.orientation)),
             };
@@ -224,7 +268,13 @@ pub fn show_loupe_view(
     ui.horizontal(|ui| {
         let mut parts: Vec<String> = Vec::new();
         if !photo.capture_time.is_empty() {
-            parts.push(photo.capture_time.get(0..19).unwrap_or(&photo.capture_time).to_string());
+            parts.push(
+                photo
+                    .capture_time
+                    .get(0..19)
+                    .unwrap_or(&photo.capture_time)
+                    .to_string(),
+            );
         }
         let cam = catalog.sym(photo.exif.camera_model);
         if !cam.is_empty() {
@@ -248,6 +298,80 @@ pub fn show_loupe_view(
             ui.weak(source_caption);
         });
     });
+
+    // Optional scrollable Filmstrip Bar centered around the current photo
+    if loupe.show_filmstrip {
+        ui.separator();
+        let window_radius = 18usize;
+        let start = selected_pos.saturating_sub(window_radius);
+        let end = (selected_pos + window_radius + 1).min(filtered_indices.len());
+        let tile = 64.0;
+
+        egui::ScrollArea::horizontal()
+            .id_salt("loupe_filmstrip")
+            .max_height(74.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for pos in start..end {
+                        let p = &catalog.photos[filtered_indices[pos]];
+                        let is_curr = pos == selected_pos;
+                        let (rect, tile_resp) =
+                            ui.allocate_exact_size(egui::vec2(tile, tile), egui::Sense::click());
+                        if tile_resp.clicked() {
+                            action.jump_to_pos = Some(pos);
+                        }
+                        if is_curr {
+                            tile_resp.scroll_to_me(Some(egui::Align::Center));
+                        }
+
+                        let p_ext = catalog.sym(p.extension_upper);
+                        let p_req = PreviewRequest {
+                            photo_id: p.id,
+                            kind: PreviewKind::Thumbnail,
+                            original_path: catalog.resolve_original_path(p, remapper),
+                            smart_preview_path: catalog.resolve_smart_preview_path(p),
+                            extension_upper: p_ext.to_string(),
+                            fallback_orientation: LrOrientation::from_code(
+                                catalog.sym(p.orientation),
+                            ),
+                        };
+
+                        let stroke = if is_curr {
+                            egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 165, 255))
+                        } else {
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(75))
+                        };
+                        let tile_painter = ui.painter();
+                        tile_painter.rect(
+                            rect,
+                            3.0,
+                            egui::Color32::from_rgb(24, 24, 26),
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+
+                        if let PreviewSlot::Ready(cached) = previews.get_or_request(p_req) {
+                            let inner = fit_aspect_rect(
+                                rect.shrink(3.0),
+                                cached.width as f32,
+                                cached.height as f32,
+                            );
+                            tile_painter.image(
+                                cached.texture.id(),
+                                inner,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                        tile_resp.on_hover_text(&p.filename);
+                    }
+                });
+            });
+    }
 
     action
 }
