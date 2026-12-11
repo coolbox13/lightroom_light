@@ -3,19 +3,26 @@ use image::DynamicImage;
 /// Lightroom Classic 2-letter corner orientation codes (stored in `ImageCacheEntry.orientation`
 /// and `Adobe_images.orientation`).
 ///
-/// Original unrotated corners clockwise: A (top-left), B (top-right), C (bottom-right), D (bottom-left).
-/// The two letters indicate which corners form the new top edge from left to right.
+/// Verified empirically against EXIF tag `0x0112` on real LrC 15.4 catalogs:
+/// - `AB` = EXIF 1 (Normal / 0°)
+/// - `BA` = EXIF 2 (Flip horizontal)
+/// - `CD` = EXIF 3 (Rotate 180°)
+/// - `DC` = EXIF 4 (Flip vertical)
+/// - `CB` = EXIF 5 (Transpose: flip horizontal + rotate 90° CCW)
+/// - `BC` = EXIF 6 (Rotate 90° CW)
+/// - `AD` = EXIF 7 (Transverse: flip horizontal + rotate 90° CW)
+/// - `DA` = EXIF 8 (Rotate 270° CW / 90° CCW)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LrOrientation {
     #[default]
     Normal, // AB (EXIF 1)
-    FlipH,         // BA (EXIF 2)
-    Rotate180,     // CD (EXIF 3)
-    FlipV,         // DC (EXIF 4)
-    Rotate90FlipH, // AD (EXIF 5)
-    Rotate90Cw,    // DA (EXIF 6)
-    Rotate270FlipH,// CB (EXIF 7)
-    Rotate270Cw,   // BC (EXIF 8)
+    FlipH,          // BA (EXIF 2)
+    Rotate180,      // CD (EXIF 3)
+    FlipV,          // DC (EXIF 4)
+    Rotate270FlipH, // CB (EXIF 5)
+    Rotate90Cw,     // BC (EXIF 6)
+    Rotate90FlipH,  // AD (EXIF 7)
+    Rotate270Cw,    // DA (EXIF 8)
 }
 
 impl LrOrientation {
@@ -25,10 +32,10 @@ impl LrOrientation {
             "BA" => Self::FlipH,
             "CD" => Self::Rotate180,
             "DC" => Self::FlipV,
-            "AD" => Self::Rotate90FlipH,
-            "DA" => Self::Rotate90Cw,
             "CB" => Self::Rotate270FlipH,
-            "BC" => Self::Rotate270Cw,
+            "BC" => Self::Rotate90Cw,
+            "AD" => Self::Rotate90FlipH,
+            "DA" => Self::Rotate270Cw,
             _ => Self::Normal,
         }
     }
@@ -39,9 +46,9 @@ impl LrOrientation {
             Self::FlipH => img.fliph(),
             Self::Rotate180 => img.rotate180(),
             Self::FlipV => img.flipv(),
-            Self::Rotate90FlipH => img.rotate90().fliph(),
-            Self::Rotate90Cw => img.rotate90(),
             Self::Rotate270FlipH => img.rotate270().fliph(),
+            Self::Rotate90Cw => img.rotate90(),
+            Self::Rotate90FlipH => img.rotate90().fliph(),
             Self::Rotate270Cw => img.rotate270(),
         }
     }
@@ -54,8 +61,8 @@ mod tests {
     #[test]
     fn parses_all_lightroom_orientations() {
         assert_eq!(LrOrientation::from_code("AB"), LrOrientation::Normal);
-        assert_eq!(LrOrientation::from_code("DA"), LrOrientation::Rotate90Cw);
-        assert_eq!(LrOrientation::from_code("BC"), LrOrientation::Rotate270Cw);
+        assert_eq!(LrOrientation::from_code("BC"), LrOrientation::Rotate90Cw);
+        assert_eq!(LrOrientation::from_code("DA"), LrOrientation::Rotate270Cw);
         assert_eq!(LrOrientation::from_code("CD"), LrOrientation::Rotate180);
         assert_eq!(LrOrientation::from_code(""), LrOrientation::Normal);
     }

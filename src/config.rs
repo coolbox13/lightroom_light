@@ -16,6 +16,8 @@ pub struct AppConfig {
     pub recent_catalogs: Vec<PathBuf>,
     #[serde(default)]
     pub path_remapper: PathRemapper,
+    #[serde(default)]
+    pub last_export_dir: Option<PathBuf>,
 }
 
 impl AppConfig {

@@ -415,16 +415,19 @@ fn decode_preview(
     // Tier 2: Original file on disk (when mounted / remapped)
     if let Some(orig_path) = &req.original_path {
         if orig_path.is_file() {
-            if let Ok((img, label)) = decode_original_file(
-                orig_path,
-                &req.extension_upper,
-                max_decoded_dim,
-            ) {
+            if let Ok((img, label, already_oriented)) =
+                decode_original_file(orig_path, &req.extension_upper, max_decoded_dim)
+            {
+                let orientation = if already_oriented {
+                    LrOrientation::Normal
+                } else {
+                    req.fallback_orientation
+                };
                 return finalize_image(
                     req.photo_id,
                     req.kind,
                     img,
-                    req.fallback_orientation,
+                    orientation,
                     max_decoded_dim,
                     label,
                 );
@@ -439,33 +442,34 @@ fn decode_preview(
     })
 }
 
+/// Returns `(image, source_label, already_oriented_by_decoder)`.
 fn decode_original_file(
     path: &Path,
     ext_upper: &str,
     max_dim: u32,
-) -> Result<(DynamicImage, String), String> {
+) -> Result<(DynamicImage, String, bool), String> {
     match ext_upper {
         "JPG" | "JPEG" | "PNG" | "TIF" | "TIFF" => {
             let bytes = fs::read(path).map_err(|e| e.to_string())?;
             let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-            Ok((img, format!("Original ({ext_upper})")))
+            Ok((img, format!("Original ({ext_upper})"), false))
         }
         "NEF" | "DNG" | "CR2" | "CR3" | "ARW" | "RAF" | "ORF" | "RW2" => {
             if let Ok(jpeg_bytes) = extract_embedded_raw_jpeg(path) {
                 if let Ok(img) = image::load_from_memory(&jpeg_bytes) {
-                    return Ok((img, format!("RAW Embedded ({ext_upper})")));
+                    return Ok((img, format!("RAW Embedded ({ext_upper})"), false));
                 }
             }
             let sips_bytes =
                 render_via_macos_sips(path, max_dim, 85).map_err(|e| e.to_string())?;
             let img = image::load_from_memory(&sips_bytes).map_err(|e| e.to_string())?;
-            Ok((img, format!("macOS ImageIO ({ext_upper})")))
+            Ok((img, format!("macOS ImageIO ({ext_upper})"), true))
         }
         "HEIC" | "HEIF" | "PSD" => {
             let sips_bytes =
                 render_via_macos_sips(path, max_dim, 85).map_err(|e| e.to_string())?;
             let img = image::load_from_memory(&sips_bytes).map_err(|e| e.to_string())?;
-            Ok((img, format!("macOS ImageIO ({ext_upper})")))
+            Ok((img, format!("macOS ImageIO ({ext_upper})"), true))
         }
         _ => Err(format!("Unsupported media format: {ext_upper}")),
     }

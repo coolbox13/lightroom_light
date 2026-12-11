@@ -1,3 +1,4 @@
+mod export_dialog;
 mod filter_bar;
 mod grid;
 mod loupe;
@@ -6,6 +7,7 @@ mod sidebar;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::Instant;
 
 use eframe::egui;
 
@@ -13,8 +15,11 @@ use crate::catalog::models::{CatalogData, PickFlag};
 use crate::catalog::schema::SchemaProfile;
 use crate::catalog::{LoadProgress, OpenMode, load_catalog_with_progress};
 use crate::config::AppConfig;
+use crate::export::{ExportJob, ExportSource, copy_photo_to_clipboard, export_photo};
 use crate::filters::{FilterContext, FilterState, SidebarScope};
 use crate::previews::cache::PreviewManager;
+use crate::previews::orientation::LrOrientation;
+use crate::ui::export_dialog::{ExportDialogCommand, ExportDialogState, show_export_dialog};
 use crate::ui::filter_bar::show_filter_bar;
 use crate::ui::grid::show_thumbnail_grid;
 use crate::ui::loupe::{LoupeState, show_loupe_view};
@@ -76,6 +81,8 @@ struct LightroomLightApp {
     catalog: Option<CatalogData>,
     previews: Option<PreviewManager>,
     loading: Option<LoadingJob>,
+    export_rx: Option<Receiver<Result<String, String>>>,
+    toast_message: Option<(String, bool, Instant)>,
     error_message: Option<String>,
     filter_state: FilterState,
     filtered_indices: Vec<usize>,
@@ -84,6 +91,7 @@ struct LightroomLightApp {
     thumb_size: f32,
     grid_columns: usize,
     loupe_state: LoupeState,
+    export_dialog: ExportDialogState,
     show_inspector: bool,
     sidebar_tab: SidebarTab,
     sidebar_filter: String,
@@ -91,12 +99,16 @@ struct LightroomLightApp {
 
 impl LightroomLightApp {
     fn new(profile: SchemaProfile) -> Self {
+        let config = AppConfig::load();
+        let export_dialog = ExportDialogState::new(config.last_export_dir.clone());
         Self {
             profile,
-            config: AppConfig::load(),
+            config,
             catalog: None,
             previews: None,
             loading: None,
+            export_rx: None,
+            toast_message: None,
             error_message: None,
             filter_state: FilterState::default(),
             filtered_indices: Vec::new(),
@@ -105,10 +117,112 @@ impl LightroomLightApp {
             thumb_size: 185.0,
             grid_columns: 4,
             loupe_state: LoupeState::default(),
+            export_dialog,
             show_inspector: true,
             sidebar_tab: SidebarTab::Folders,
             sidebar_filter: String::new(),
         }
+    }
+
+    fn poll_export(&mut self) {
+        let Some(rx) = &self.export_rx else {
+            return;
+        };
+        if let Ok(result) = rx.try_recv() {
+            self.export_rx = None;
+            match result {
+                Ok(msg) => {
+                    self.toast_message = Some((msg, false, Instant::now()));
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "Export failed");
+                    self.toast_message = Some((format!("Export error: {err}"), true, Instant::now()));
+                }
+            }
+        }
+    }
+
+    fn start_export_job(&mut self, job: ExportJob, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let outcome = export_photo(&job).map(|res| {
+                let kb = res.file_bytes / 1024;
+                format!(
+                    "Exported {} ({}×{}, {} KB via {})",
+                    res.output_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file"),
+                    res.width,
+                    res.height,
+                    kb,
+                    res.source_used
+                )
+            });
+            let _ = tx.send(outcome.map_err(|e| format!("{e:#}")));
+            ctx_clone.request_repaint();
+        });
+        self.export_rx = Some(rx);
+    }
+
+    fn start_clipboard_copy(
+        &mut self,
+        photo_id: i64,
+        extension_upper: String,
+        fallback_orientation: LrOrientation,
+        original_path: Option<PathBuf>,
+        source: ExportSource,
+        max_edge: Option<u32>,
+        ctx: &egui::Context,
+    ) {
+        let preview_index = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.preview_index.clone());
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let outcome = copy_photo_to_clipboard(
+                photo_id,
+                &extension_upper,
+                fallback_orientation,
+                original_path.as_deref(),
+                preview_index.as_deref(),
+                source,
+                max_edge,
+            )
+            .map(|(w, h, src)| format!("Copied to clipboard ({w}×{h} via {src})"));
+            let _ = tx.send(outcome.map_err(|e| format!("{e:#}")));
+            ctx_clone.request_repaint();
+        });
+        self.export_rx = Some(rx);
+    }
+
+    fn trigger_quick_copy_selected(&mut self, ctx: &egui::Context) {
+        if self.export_rx.is_some() {
+            return;
+        }
+        let Some(cat) = &self.catalog else {
+            return;
+        };
+        let Some(idx) = self.selected_photo_idx() else {
+            return;
+        };
+        let photo = &cat.photos[idx];
+        let photo_id = photo.id;
+        let ext_upper = cat.sym(photo.extension_upper).to_string();
+        let fallback_orientation = LrOrientation::from_code(cat.sym(photo.orientation));
+        let original_path = cat.resolve_original_path(photo, &self.config.path_remapper);
+        self.start_clipboard_copy(
+            photo_id,
+            ext_upper,
+            fallback_orientation,
+            original_path,
+            ExportSource::LightroomPreview,
+            Some(2048),
+            ctx,
+        );
     }
 
     fn start_loading_catalog(&mut self, path: PathBuf, mode: OpenMode, ctx: &egui::Context) {
@@ -219,6 +333,26 @@ impl LightroomLightApp {
         if self.filtered_indices.is_empty() || ctx.egui_wants_keyboard_input() {
             return;
         }
+
+        // Global shortcuts when a photo is selected: ⌘E (Export) and ⌘C (Copy image)
+        if self.selected_pos.is_some() {
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) {
+                self.export_dialog.open = true;
+                return;
+            }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::C)) {
+                self.trigger_quick_copy_selected(ctx);
+                return;
+            }
+        }
+
+        if self.export_dialog.open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.export_dialog.open = false;
+            }
+            return;
+        }
+
         let max_idx = self.filtered_indices.len() - 1;
 
         match self.view_mode {
@@ -277,13 +411,22 @@ impl eframe::App for LightroomLightApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_loading(&ctx);
+        self.poll_export();
         if let Some(previews) = &mut self.previews {
             previews.begin_frame(&ctx);
         }
         self.handle_keyboard(&ctx);
 
+        // Expire toast after 7 seconds
+        if let Some((_, _, at)) = &self.toast_message {
+            if at.elapsed().as_secs() >= 7 {
+                self.toast_message = None;
+            }
+        }
+
         let mut filter_changed = false;
         let mut pending_open: Option<(PathBuf, OpenMode)> = None;
+        let mut pending_quick_copy = false;
 
         // Top toolbar
         egui::Panel::top("toolbar").show(ui, |ui| {
@@ -357,6 +500,24 @@ impl eframe::App for LightroomLightApp {
                                 .show_value(false),
                         );
                     }
+
+                    let has_sel = self.selected_pos.is_some();
+                    let export_busy = self.export_rx.is_some();
+                    ui.separator();
+                    if ui
+                        .add_enabled(has_sel && !export_busy, egui::Button::new("Export… (⌘E)"))
+                        .on_hover_text("Export selected photo (JPEG/PNG with HEIC/DNG/NEF conversion)")
+                        .clicked()
+                    {
+                        self.export_dialog.open = true;
+                    }
+                    if ui
+                        .add_enabled(has_sel && !export_busy, egui::Button::new("Copy (⌘C)"))
+                        .on_hover_text("Copy selected photo preview straight to macOS clipboard")
+                        .clicked()
+                    {
+                        pending_quick_copy = true;
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -389,6 +550,16 @@ impl eframe::App for LightroomLightApp {
                 if let Some(job) = &self.loading {
                     ui.spinner();
                     ui.label(&job.status_text);
+                } else if self.export_rx.is_some() {
+                    ui.spinner();
+                    ui.label("Exporting / converting photo…");
+                } else if let Some((msg, is_err, _)) = &self.toast_message {
+                    let color = if *is_err {
+                        egui::Color32::LIGHT_RED
+                    } else {
+                        egui::Color32::from_rgb(120, 215, 140)
+                    };
+                    ui.colored_label(color, msg);
                 } else if let Some(cat) = &self.catalog {
                     let scope_label = match &self.filter_state.scope {
                         SidebarScope::All => "All Photographs".to_string(),
@@ -549,6 +720,12 @@ impl eframe::App for LightroomLightApp {
                                 as usize;
                             self.selected_pos = Some(next);
                         }
+                        if action.open_export {
+                            self.export_dialog.open = true;
+                        }
+                        if action.copy_clipboard {
+                            pending_quick_copy = true;
+                        }
                     }
                     ViewMode::List => {
                         let row_height = 24.0;
@@ -620,6 +797,50 @@ impl eframe::App for LightroomLightApp {
                 });
             }
         });
+
+        // Modal Quick Export dialog
+        if let (Some(cat), Some(photo_idx)) = (&self.catalog, self.selected_photo_idx()) {
+            let cmd = show_export_dialog(
+                &ctx,
+                &mut self.export_dialog,
+                cat,
+                photo_idx,
+                &self.config.path_remapper,
+                self.export_rx.is_some(),
+            );
+            match cmd {
+                ExportDialogCommand::None => {}
+                ExportDialogCommand::DestinationChanged(dir) => {
+                    self.config.last_export_dir = Some(dir);
+                    self.config.save();
+                }
+                ExportDialogCommand::RunExport(job) => {
+                    self.start_export_job(job, &ctx);
+                }
+                ExportDialogCommand::CopyClipboard {
+                    photo_id,
+                    extension_upper,
+                    fallback_orientation,
+                    original_path,
+                    source,
+                    max_edge,
+                } => {
+                    self.start_clipboard_copy(
+                        photo_id,
+                        extension_upper,
+                        fallback_orientation,
+                        original_path,
+                        source,
+                        max_edge,
+                        &ctx,
+                    );
+                }
+            }
+        }
+
+        if pending_quick_copy {
+            self.trigger_quick_copy_selected(&ctx);
+        }
 
         if let Some((path, mode)) = pending_open {
             self.start_loading_catalog(path, mode, &ctx);

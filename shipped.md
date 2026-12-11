@@ -4,6 +4,20 @@ Log of completed milestones and implemented features.
 
 ---
 
+## 2026-12-11 — Phase 5 & Orientation Fix: Quick Export (HEIC/DNG/NEF), Clipboard Copy & Catalina `.app` Bundles
+- **Orientation Fix (`src/previews/orientation.rs`, `src/previews/cache.rs`):**
+  - Empirically verified Lightroom Classic's 2-letter orientation codes against raw EXIF `0x0112` tags on real catalog files: `AB = EXIF 1 (0°)`, `BC = EXIF 6 (90° CW)`, `CD = EXIF 3 (180°)`, `DA = EXIF 8 (270° CW / 90° CCW)`. Fixed swapped `BC`/`DA` (which caused portrait images to render 180° upside down) and prevented double-rotation on `sips`-decoded HEIC/RAW originals.
+- **Quick Export & Format Conversion (`src/export/mod.rs`, `src/ui/export_dialog.rs`):**
+  - Export modal (`⌘E` + toolbar & Loupe **Export…** button) supporting **Lightroom Preview (with edits baked in)** and **Original File (unedited)**.
+  - Output as **JPEG** (configurable quality `60–100%`) or lossless **PNG**, with high-quality Lanczos3 resize presets (`Original`, `2048 px`, `1600 px`, `1080 px`), collision-safe filenames (`_1`, `_2`), persisted last export folder, and optional **Reveal in Finder**.
+  - Built-in **HEIC / DNG / NEF** conversion via `Previews.lrdata`, macOS `ImageIO`/`sips`, and embedded RAW JPEG fallback (works even for modern camera RAWs on Catalina 10.15).
+  - **Copy Image to Clipboard (`⌘C`):** Instant background render straight to macOS clipboard via `arboard` for pasting directly into Mail, Messages, or WhatsApp.
+- **Standalone macOS `.app` Bundles (`scripts/build_macos.sh`):**
+  - Built and verified both `dist/Lightroom Light (AppleSilicon).app` (`arm64`) and `dist/Lightroom Light (Intel-Catalina).app` (`x86_64`, `minos 10.15`, zero macOS 11+ frameworks).
+  - 7/7 unit tests passing, zero compiler warnings.
+
+---
+
 ## 2026-12-11 — Phase 3 & 4: Preview Pipeline, Virtualized Thumbnail Grid & Loupe View
 - **Multi-Tier Preview Engine (`src/previews/`):**
   - Discovers `<Catalog> Previews.lrdata` read-only (SMB-safe cached `previews.db`) and indexes `ImageCacheEntry` + `PyramidLevel` (`src/previews/index.rs`).

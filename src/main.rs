@@ -1,5 +1,6 @@
 mod catalog;
 mod config;
+mod export;
 mod filters;
 mod logging;
 mod platform;

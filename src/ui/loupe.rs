@@ -25,6 +25,8 @@ impl Default for LoupeState {
 pub struct LoupeAction {
     pub exit_to_grid: bool,
     pub step_delta: isize,
+    pub open_export: bool,
+    pub copy_clipboard: bool,
 }
 
 pub fn show_loupe_view(
@@ -39,6 +41,8 @@ pub fn show_loupe_view(
     let mut action = LoupeAction {
         exit_to_grid: false,
         step_delta: 0,
+        open_export: false,
+        copy_clipboard: false,
     };
 
     let Some(&photo_idx) = filtered_indices.get(selected_pos) else {
@@ -106,6 +110,19 @@ pub fn show_loupe_view(
 
         ui.separator();
         ui.strong(&photo.filename);
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Export… (⌘E)").clicked() {
+                action.open_export = true;
+            }
+            if ui
+                .button("Copy (⌘C)")
+                .on_hover_text("Copy edited preview to macOS clipboard")
+                .clicked()
+            {
+                action.copy_clipboard = true;
+            }
+        });
     });
     ui.separator();
 

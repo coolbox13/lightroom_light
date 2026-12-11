@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1.0"
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 clap = { version = "4.6", features = ["derive"] }
 directories = "6.0"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "persistence"] }

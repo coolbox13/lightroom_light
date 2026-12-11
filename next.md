@@ -1,17 +1,18 @@
 # Next — Current Status & Short-Term TODOs
 
 ## Current Status
-- **Phase:** Phase 3 (Preview Pipeline) & Phase 4 (Virtualized Thumbnail Grid + Loupe View) complete! Moving into **Phase 5 — Quick Export (with HEIC/DNG/NEF conversion) & Catalina `.app` Packaging**.
-- **Tests:** 6/6 unit tests passing (`StringInterner`, nested folder tree, newest-first date tree, `PathRemapper`, `FilterPipeline`, `LrOrientation`).
-- **Dual-target builds:** Both `aarch64-apple-darwin` (M1) and `x86_64-apple-darwin` (Catalina 10.15) verified.
+- **Milestone:** **MVP Complete (Phases 0–5 shipped!)**
+  - Read-only Lightroom Classic 15.4 catalog browser (`Adobe_DBVersion 1504001`)
+  - Hierarchical Folders, Collections/Sets, and Dates sidebar + root volume remapping
+  - Modular Filter Bar (Search, Keyword, Format, Rating, Flag, Color Label)
+  - Multi-tier Preview Pipeline (`Previews.lrdata` split JPEGs + `.lrprev` + `root-pixels.db` + embedded RAW + macOS `sips`) with empirically verified orientation (`AB`/`BC`/`CD`/`DA`)
+  - Virtualized Darkroom Thumbnail Grid + Loupe View (`Space`, `←`/`→`, `Z` pan/zoom, `Esc`)
+  - Quick Export (`⌘E`) with HEIC/DNG/NEF conversion (JPEG/PNG + resize presets + Finder reveal) & Copy to Clipboard (`⌘C`)
+  - Standalone `.app` bundles built for both **Apple Silicon M1** and **Intel macOS Catalina 10.15** (`dist/`)
+- **Tests:** 7/7 unit tests passing, zero compiler warnings.
 
-## Short-Term TODOs (Phase 5)
-- [ ] Implement `src/export/mod.rs`:
-  - Quick Export from **Lightroom Preview (with edits baked in)** OR **Original File (unedited)**
-  - Format conversion to **JPEG** (configurable quality) or **PNG**, with optional max-dimension resize (Original / 2048px / 1600px / 1080px)
-  - Built-in HEIC / DNG / NEF conversion via preview extraction + embedded RAW JPEG + macOS `sips` / `ImageIO`
-  - **Copy Image to Clipboard** (`⌘C` / button) for pasting straight into Mail / Messages / WhatsApp
-  - Optional basic EXIF re-injection or reveal-exported-file in Finder
-- [ ] Implement `src/ui/export_dialog.rs`: clean Export modal (`⌘E` shortcut + toolbar/Loupe Export button)
-- [ ] Build standalone `.app` bundles via `./scripts/build_macos.sh all` and verify both `dist/Lightroom Light (AppleSilicon).app` and `dist/Lightroom Light (Intel-Catalina).app` (`minos 10.15` + framework audit)
-- [ ] Smoke-test `Intel-Catalina.app` on the older Catalina iMac over USB/SMB mount
+## Short-Term TODOs (Real-World Verification & Polish)
+- [ ] Verify portrait/rotated photos look right-side-up on `/Users/hermanhello/Pictures/Lightroom/Lightroom Catalog-v13-4.lrcat`
+- [ ] Test Quick Export (`⌘E`) & Copy to Clipboard (`⌘C`) on JPG, NEF, DNG, and HEIC photos
+- [ ] Copy `dist/Lightroom Light (Intel-Catalina).app` to the Catalina 10.15 iMac and smoke-test over USB external disk & SMB network mount
+- [ ] Check backlog items (`backlog.md`) for next iteration priorities (e.g. EXIF re-injection on preview export, multi-select batch export, Loupe filmstrip, or Smart Previews fallback)
