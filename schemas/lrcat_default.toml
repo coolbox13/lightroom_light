@@ -47,7 +47,7 @@ ORDER BY pathFromRoot COLLATE NOCASE
 """
 
 collections = """
-SELECT id_local, parent, name, creationId
+SELECT id_local, parent, name, COALESCE(creationId, '')
 FROM AgLibraryCollection
 WHERE systemOnly = 0
 ORDER BY name COLLATE NOCASE
@@ -73,6 +73,9 @@ SELECT
     COALESCE(i.fileWidth, 0),
     COALESCE(i.fileHeight, 0),
     COALESCE(i.orientation, ''),
+    COALESCE(i.copyName, ''),
+    COALESCE(i.pyramidIDCache, ''),
+    i.aspectRatioCache,
     COALESCE(cam.value, ''),
     COALESCE(lens.value, ''),
     exif.focalLength,

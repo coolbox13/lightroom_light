@@ -1,19 +1,26 @@
-use std::collections::HashSet;
+mod filter_bar;
+mod sidebar;
+
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 use eframe::egui;
 
-use crate::catalog::load_catalog;
 use crate::catalog::models::{CatalogData, PickFlag};
 use crate::catalog::schema::SchemaProfile;
-use crate::filters::{FilterContext, FilterState};
+use crate::catalog::{LoadProgress, OpenMode, load_catalog_with_progress};
+use crate::config::AppConfig;
+use crate::filters::{FilterContext, FilterState, SidebarScope};
+use crate::ui::filter_bar::show_filter_bar;
+use crate::ui::sidebar::{SidebarTab, show_sidebar};
 
 pub fn run_gui(initial_catalog: Option<PathBuf>, profile: SchemaProfile) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Lightroom Light (Read-Only)")
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([840.0, 560.0]),
+            .with_inner_size([1320.0, 840.0])
+            .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
 
@@ -22,7 +29,11 @@ pub fn run_gui(initial_catalog: Option<PathBuf>, profile: SchemaProfile) -> anyh
         options,
         Box::new(move |cc| {
             configure_darkroom_theme(&cc.egui_ctx);
-            Ok(Box::new(LightroomLightApp::new(initial_catalog, profile)))
+            let mut app = LightroomLightApp::new(profile);
+            if let Some(path) = initial_catalog {
+                app.start_loading_catalog(path, OpenMode::Auto, &cc.egui_ctx);
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
@@ -35,52 +46,115 @@ fn configure_darkroom_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+enum LoadMessage {
+    Progress(LoadProgress),
+    Finished(Result<CatalogData, String>),
+}
+
+struct LoadingJob {
+    source_path: PathBuf,
+    status_text: String,
+    copy_fraction: Option<f32>,
+    rx: Receiver<LoadMessage>,
+}
+
 struct LightroomLightApp {
     profile: SchemaProfile,
+    config: AppConfig,
     catalog: Option<CatalogData>,
+    loading: Option<LoadingJob>,
     error_message: Option<String>,
     filter_state: FilterState,
     filtered_indices: Vec<usize>,
-    selected_photo_idx: Option<usize>,
+    selected_pos: Option<usize>,
     show_inspector: bool,
     sidebar_tab: SidebarTab,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidebarTab {
-    Folders,
-    Collections,
+    sidebar_filter: String,
 }
 
 impl LightroomLightApp {
-    fn new(initial_catalog: Option<PathBuf>, profile: SchemaProfile) -> Self {
-        let mut app = Self {
+    fn new(profile: SchemaProfile) -> Self {
+        Self {
             profile,
+            config: AppConfig::load(),
             catalog: None,
+            loading: None,
             error_message: None,
             filter_state: FilterState::default(),
             filtered_indices: Vec::new(),
-            selected_photo_idx: None,
+            selected_pos: None,
             show_inspector: true,
             sidebar_tab: SidebarTab::Folders,
-        };
-        if let Some(path) = initial_catalog {
-            app.open_catalog(path, false);
+            sidebar_filter: String::new(),
         }
-        app
     }
 
-    fn open_catalog(&mut self, path: PathBuf, force_refresh: bool) {
-        match load_catalog(&path, &self.profile, force_refresh) {
-            Ok(data) => {
-                self.catalog = Some(data);
-                self.error_message = None;
-                self.filter_state.reset();
-                self.selected_photo_idx = None;
-                self.recompute_filter();
+    fn start_loading_catalog(&mut self, path: PathBuf, mode: OpenMode, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let profile = self.profile.clone();
+        let path_clone = path.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let result = load_catalog_with_progress(&path_clone, &profile, mode, |progress| {
+                let _ = tx.send(LoadMessage::Progress(progress));
+                ctx_clone.request_repaint();
+            });
+            let _ = tx.send(LoadMessage::Finished(result.map_err(|e| format!("{e:#}"))));
+            ctx_clone.request_repaint();
+        });
+
+        self.loading = Some(LoadingJob {
+            source_path: path,
+            status_text: "Opening catalog...".into(),
+            copy_fraction: None,
+            rx,
+        });
+        self.error_message = None;
+    }
+
+    fn poll_loading(&mut self) {
+        let mut finished_result: Option<Result<CatalogData, String>> = None;
+
+        if let Some(job) = &mut self.loading {
+            while let Ok(msg) = job.rx.try_recv() {
+                match msg {
+                    LoadMessage::Progress(LoadProgress::Copying {
+                        copied_bytes,
+                        total_bytes,
+                    }) => {
+                        let copied_mb = copied_bytes as f64 / (1024.0 * 1024.0);
+                        let total_mb = total_bytes.max(1) as f64 / (1024.0 * 1024.0);
+                        job.copy_fraction = Some((copied_bytes as f64 / total_bytes.max(1) as f64) as f32);
+                        job.status_text = format!(
+                            "Copying catalog from network share to local cache: {copied_mb:.0} / {total_mb:.0} MB"
+                        );
+                    }
+                    LoadMessage::Progress(LoadProgress::Stage(text)) => {
+                        job.copy_fraction = None;
+                        job.status_text = text;
+                    }
+                    LoadMessage::Finished(res) => {
+                        finished_result = Some(res);
+                    }
+                }
             }
-            Err(err) => {
-                self.error_message = Some(format!("{err:#}"));
+        }
+
+        if let Some(res) = finished_result {
+            self.loading = None;
+            match res {
+                Ok(data) => {
+                    self.config.record_recent_catalog(&data.source_path);
+                    self.catalog = Some(data);
+                    self.error_message = None;
+                    self.filter_state.reset_all();
+                    self.selected_pos = None;
+                    self.recompute_filter();
+                }
+                Err(err) => {
+                    self.error_message = Some(err);
+                }
             }
         }
     }
@@ -88,247 +162,449 @@ impl LightroomLightApp {
     fn recompute_filter(&mut self) {
         let Some(cat) = &self.catalog else {
             self.filtered_indices.clear();
+            self.selected_pos = None;
             return;
         };
         let pipeline = self.filter_state.build_pipeline();
         let ctx = FilterContext {
+            interner: &cat.interner,
             keywords: &cat.keywords,
         };
         self.filtered_indices = pipeline.filter_indices(&cat.photos, &ctx);
+        if self.filtered_indices.is_empty() {
+            self.selected_pos = None;
+        } else if let Some(pos) = self.selected_pos {
+            if pos >= self.filtered_indices.len() {
+                self.selected_pos = Some(self.filtered_indices.len() - 1);
+            }
+        }
+    }
+
+    fn selected_photo_idx(&self) -> Option<usize> {
+        let pos = self.selected_pos?;
+        self.filtered_indices.get(pos).copied()
     }
 }
 
 impl eframe::App for LightroomLightApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let mut filter_changed = false;
+        self.poll_loading();
 
+        let ctx = ui.ctx().clone();
+        let mut filter_changed = false;
+        let mut pending_open: Option<(PathBuf, OpenMode)> = None;
+
+        // Keyboard up/down navigation when a list item is selected
+        if !self.filtered_indices.is_empty() && !ctx.egui_wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                self.selected_pos = Some(match self.selected_pos {
+                    Some(p) => (p + 1).min(self.filtered_indices.len() - 1),
+                    None => 0,
+                });
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                self.selected_pos = Some(match self.selected_pos {
+                    Some(p) => p.saturating_sub(1),
+                    None => 0,
+                });
+            }
+        }
+
+        // Top toolbar
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Open Catalog...").clicked() {
+                let busy = self.loading.is_some();
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Open Catalog…"))
+                    .clicked()
+                {
                     if let Some(path) = crate::platform::pick_lrcat_file() {
-                        self.open_catalog(path, false);
+                        pending_open = Some((path, OpenMode::Auto));
                     }
+                }
+
+                if !self.config.recent_catalogs.is_empty() {
+                    ui.menu_button("Recent ▾", |ui| {
+                        for recent in self.config.recent_catalogs.clone() {
+                            let label = recent
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("catalog.lrcat");
+                            if ui
+                                .button(label)
+                                .on_hover_text(recent.display().to_string())
+                                .clicked()
+                            {
+                                pending_open = Some((recent, OpenMode::Auto));
+                                ui.close();
+                            }
+                        }
+                    });
                 }
 
                 if let Some(source) = self.catalog.as_ref().map(|c| c.source_path.clone()) {
-                    if ui.button("Refresh").clicked() {
-                        self.open_catalog(source, true);
-                    }
-                }
-
-                ui.separator();
-
-                ui.label("Search:");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.filter_state.text_query)
-                            .desired_width(180.0)
-                            .hint_text("filename, camera, lens..."),
-                    )
-                    .changed()
-                {
-                    filter_changed = true;
-                }
-
-                ui.label("Rating:");
-                for stars in 0..=5u8 {
-                    let label = if stars == 0 {
-                        "All".to_string()
-                    } else {
-                        format!("{stars}★+")
-                    };
                     if ui
-                        .selectable_label(self.filter_state.min_rating == stars, label)
+                        .add_enabled(!busy, egui::Button::new("Refresh"))
+                        .on_hover_text("Reload catalog (re-syncs local cache if on network share)")
                         .clicked()
                     {
-                        self.filter_state.min_rating = stars;
-                        filter_changed = true;
+                        pending_open = Some((source.clone(), OpenMode::Auto));
                     }
-                }
-
-                ui.separator();
-                let picked_only = self.filter_state.pick_flag == Some(PickFlag::Picked);
-                if ui.selectable_label(picked_only, "Picked").clicked() {
-                    self.filter_state.pick_flag = if picked_only {
-                        None
-                    } else {
-                        Some(PickFlag::Picked)
-                    };
-                    filter_changed = true;
-                }
-
-                if ui.button("Reset Filters").clicked() {
-                    self.filter_state.reset();
-                    filter_changed = true;
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Force Cache Copy"))
+                        .on_hover_text("Copy catalog into local cache even if mounted locally")
+                        .clicked()
+                    {
+                        pending_open = Some((source, OpenMode::ForceLocalCache));
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.toggle_value(&mut self.show_inspector, "Inspector");
                 });
             });
+
+            ui.separator();
+
+            if show_filter_bar(ui, self.catalog.as_ref(), &mut self.filter_state) {
+                filter_changed = true;
+            }
         });
 
+        // Bottom status bar
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if let Some(cat) = &self.catalog {
+                if let Some(job) = &self.loading {
+                    ui.spinner();
+                    ui.label(&job.status_text);
+                } else if let Some(cat) = &self.catalog {
+                    let scope_label = match &self.filter_state.scope {
+                        SidebarScope::All => "All Photographs".to_string(),
+                        SidebarScope::FolderBranch { label, .. } => format!("Folder: {label}"),
+                        SidebarScope::Collection { label, .. } => format!("Collection: {label}"),
+                        SidebarScope::DatePrefix { label, .. } => format!("Date: {label}"),
+                    };
+                    let mode_tag = if cat.via_local_cache {
+                        "CACHED COPY"
+                    } else {
+                        "DIRECT READ-ONLY"
+                    };
                     ui.label(format!(
-                        "{}  |  DB v{}  |  Showing {} of {} photos  |  READ-ONLY",
+                        "{}  |  LrC DB v{}  |  {}  |  Showing {} of {} photos  |  {} folders  |  {} collections  |  {}",
                         cat.source_path
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("catalog"),
                         cat.db_version,
+                        scope_label,
                         self.filtered_indices.len(),
-                        cat.stats.photo_count
+                        cat.stats.photo_count,
+                        cat.stats.folder_count,
+                        cat.stats.collection_count,
+                        mode_tag,
                     ));
                 } else {
-                    ui.label("No catalog open — click 'Open Catalog...' to browse a .lrcat file read-only.");
+                    ui.label("No catalog open — click 'Open Catalog…' to browse a Lightroom Classic .lrcat file strictly read-only.");
                 }
             });
         });
 
+        // Left sidebar (Folders / Collections / Dates)
         egui::Panel::left("sidebar")
-            .default_size(250.0)
+            .default_size(270.0)
             .resizable(true)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Folders, "Folders");
-                    ui.selectable_value(
-                        &mut self.sidebar_tab,
-                        SidebarTab::Collections,
-                        "Collections",
-                    );
-                });
-                ui.separator();
-
-                if ui
-                    .selectable_label(
-                        self.filter_state.folder_id.is_none()
-                            && self.filter_state.collection_photo_ids.is_none(),
-                        "All Photographs",
-                    )
-                    .clicked()
-                {
-                    self.filter_state.folder_id = None;
-                    self.filter_state.collection_photo_ids = None;
+                let action = show_sidebar(
+                    ui,
+                    &mut self.sidebar_tab,
+                    &mut self.sidebar_filter,
+                    self.catalog.as_ref(),
+                    &mut self.filter_state,
+                    &self.config.path_remapper,
+                );
+                if action.scope_changed {
                     filter_changed = true;
                 }
-
-                ui.separator();
-
-                if let Some(cat) = &self.catalog {
-                    egui::ScrollArea::vertical().show(ui, |ui| match self.sidebar_tab {
-                        SidebarTab::Folders => {
-                            for folder in &cat.folders {
-                                let label = if folder.path_from_root.is_empty() {
-                                    "(root)".to_string()
-                                } else {
-                                    folder.path_from_root.clone()
-                                };
-                                let selected = self.filter_state.folder_id == Some(folder.id);
-                                if ui.selectable_label(selected, label).clicked() {
-                                    self.filter_state.folder_id = Some(folder.id);
-                                    self.filter_state.collection_photo_ids = None;
-                                    filter_changed = true;
-                                }
-                            }
-                        }
-                        SidebarTab::Collections => {
-                            for col in &cat.collections {
-                                let prefix = if col.is_set { "▸ " } else { "  " };
-                                let count = cat
-                                    .collection_images
-                                    .get(&col.id)
-                                    .map(|v| v.len())
-                                    .unwrap_or(0);
-                                let label = format!("{prefix}{} ({count})", col.name);
-                                if ui.selectable_label(false, label).clicked() && !col.is_set {
-                                    let ids: HashSet<i64> = cat
-                                        .collection_images
-                                        .get(&col.id)
-                                        .cloned()
-                                        .unwrap_or_default()
-                                        .into_iter()
-                                        .collect();
-                                    self.filter_state.folder_id = None;
-                                    self.filter_state.collection_photo_ids = Some(ids);
-                                    filter_changed = true;
-                                }
-                            }
-                        }
-                    });
+                if let Some(orig_root) = action.remap_root_requested {
+                    if let Some(new_dir) = crate::platform::pick_folder(&format!(
+                        "Locate local or mounted folder for: {orig_root}"
+                    )) {
+                        self.config.path_remapper.set_override(orig_root, &new_dir);
+                        self.config.save();
+                    }
+                }
+                if let Some(orig_root) = action.clear_remap_requested {
+                    self.config.path_remapper.clear_override(&orig_root);
+                    self.config.save();
                 }
             });
 
+        // Right metadata inspector
         if self.show_inspector {
             egui::Panel::right("inspector")
-                .default_size(260.0)
+                .default_size(280.0)
                 .resizable(true)
                 .show(ui, |ui| {
-                    ui.heading("Metadata");
-                    ui.separator();
-                    if let (Some(cat), Some(idx)) = (&self.catalog, self.selected_photo_idx) {
-                        if let Some(p) = cat.photos.get(idx) {
-                            ui.strong(&p.filename);
-                            ui.label(format!("Format: {}", p.extension_upper));
-                            ui.label(format!("Captured: {}", p.capture_time));
-                            ui.label(format!("Dimensions: {} x {}", p.width, p.height));
-                            ui.label(format!("Rating: {}★", p.rating));
-                            if !p.color_label.is_empty() {
-                                ui.label(format!("Label: {}", p.color_label));
-                            }
-                            ui.separator();
-                            if !p.exif.camera_model.is_empty() {
-                                ui.label(format!("Camera: {}", p.exif.camera_model));
-                            }
-                            if !p.exif.lens.is_empty() {
-                                ui.label(format!("Lens: {}", p.exif.lens));
-                            }
-                            if let Some(fl) = p.exif.focal_length_mm {
-                                ui.label(format!("Focal Length: {fl:.0} mm"));
-                            }
-                            if let Some(iso) = p.exif.iso {
-                                ui.label(format!("ISO: {iso:.0}"));
-                            }
-                        }
-                    } else {
-                        ui.label("Select a photo to inspect metadata.");
-                    }
+                    show_inspector(ui, self.catalog.as_ref(), self.selected_photo_idx());
                 });
         }
 
+        // Center panel
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(err) = &self.error_message {
                 ui.colored_label(egui::Color32::LIGHT_RED, format!("Error: {err}"));
                 ui.separator();
             }
 
-            if let Some(cat) = &self.catalog {
-                let row_height = 24.0;
-                let total_rows = self.filtered_indices.len();
-                egui::ScrollArea::vertical().show_rows(ui, row_height, total_rows, |ui, range| {
-                    for pos in range {
-                        let photo_idx = self.filtered_indices[pos];
-                        let photo = &cat.photos[photo_idx];
-                        let selected = self.selected_photo_idx == Some(photo_idx);
-                        let line = format!(
-                            "{}  |  {}  |  {}★  |  {}",
-                            photo.filename, photo.capture_time, photo.rating, photo.extension_upper
+            if let Some(job) = &self.loading {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(120.0);
+                    ui.heading(
+                        job.source_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Loading catalog"),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(&job.status_text);
+                    if let Some(frac) = job.copy_fraction {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(360.0)
+                                .show_percentage(),
                         );
-                        if ui.selectable_label(selected, line).clicked() {
-                            self.selected_photo_idx = Some(photo_idx);
-                        }
+                    } else {
+                        ui.add_space(8.0);
+                        ui.spinner();
                     }
                 });
+                return;
+            }
+
+            if let Some(cat) = &self.catalog {
+                if self.filtered_indices.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label("No photos match the current scope and filters.");
+                    });
+                    return;
+                }
+
+                // Header row
+                ui.horizontal(|ui| {
+                    ui.strong(format!(
+                        "Photographs ({}) — virtualized list (Phase 3 adds thumbnail grid + loupe)",
+                        self.filtered_indices.len()
+                    ));
+                });
+                ui.separator();
+
+                let row_height = 24.0;
+                let total_rows = self.filtered_indices.len();
+                egui::ScrollArea::vertical()
+                    .id_salt("photo_list_scroll")
+                    .show_rows(ui, row_height, total_rows, |ui, range| {
+                        for pos in range {
+                            let photo_idx = self.filtered_indices[pos];
+                            let photo = &cat.photos[photo_idx];
+                            let selected = self.selected_pos == Some(pos);
+
+                            let ext = cat.sym(photo.extension_upper);
+                            let cam = cat.sym(photo.exif.camera_model);
+                            let flag_icon = match photo.pick {
+                                PickFlag::Picked => "⚑ ",
+                                PickFlag::Rejected => "✕ ",
+                                PickFlag::Unflagged => "  ",
+                            };
+                            let stars = if photo.rating > 0 {
+                                format!("{}★", photo.rating)
+                            } else {
+                                "  ".to_string()
+                            };
+                            let copy_suffix = if photo.copy_name.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", photo.copy_name)
+                            };
+                            let line = format!(
+                                "{flag_icon}{:<32}  {:<19}  {:<4}  {:<5}  {}{}",
+                                photo.filename,
+                                photo.capture_time.get(0..19).unwrap_or(&photo.capture_time),
+                                stars,
+                                ext,
+                                cam,
+                                copy_suffix
+                            );
+
+                            if ui
+                                .selectable_label(selected, egui::RichText::new(line).monospace())
+                                .clicked()
+                            {
+                                self.selected_pos = Some(pos);
+                            }
+                        }
+                    });
             } else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Open a Lightroom Classic .lrcat catalog to begin (strictly read-only).");
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(120.0);
+                        ui.heading("Lightroom Light");
+                        ui.add_space(6.0);
+                        ui.label("Read-only Lightroom Classic catalog browser & quick exporter.");
+                        ui.add_space(12.0);
+                        if ui.button("Open Catalog…").clicked() {
+                            if let Some(path) = crate::platform::pick_lrcat_file() {
+                                pending_open = Some((path, OpenMode::Auto));
+                            }
+                        }
+                    });
                 });
             }
         });
+
+        if let Some((path, mode)) = pending_open {
+            self.start_loading_catalog(path, mode, &ctx);
+        }
 
         if filter_changed {
             self.recompute_filter();
         }
     }
+}
+
+fn show_inspector(ui: &mut egui::Ui, catalog: Option<&CatalogData>, selected_idx: Option<usize>) {
+    ui.heading("Metadata");
+    ui.separator();
+
+    let (Some(cat), Some(idx)) = (catalog, selected_idx) else {
+        ui.weak("Select a photo to inspect metadata.");
+        return;
+    };
+    let Some(p) = cat.photos.get(idx) else {
+        return;
+    };
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.strong(&p.filename);
+        if !p.copy_name.is_empty() {
+            ui.weak(format!("Virtual copy: {}", p.copy_name));
+        }
+
+        ui.add_space(6.0);
+        egui::Grid::new("meta_grid")
+            .num_columns(2)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                ui.weak("Format");
+                ui.label(cat.sym(p.extension_upper));
+                ui.end_row();
+
+                ui.weak("Captured");
+                ui.label(if p.capture_time.is_empty() {
+                    "—"
+                } else {
+                    &p.capture_time
+                });
+                ui.end_row();
+
+                ui.weak("Dimensions");
+                if p.width > 0 && p.height > 0 {
+                    ui.label(format!("{} × {}", p.width, p.height));
+                } else {
+                    ui.label("—");
+                }
+                ui.end_row();
+
+                ui.weak("Rating");
+                ui.label(if p.rating > 0 {
+                    format!("{} ({}★)", "★".repeat(p.rating as usize), p.rating)
+                } else {
+                    "Unrated".to_string()
+                });
+                ui.end_row();
+
+                ui.weak("Flag");
+                ui.label(p.pick.label());
+                ui.end_row();
+
+                let lbl = cat.sym(p.color_label);
+                if !lbl.is_empty() {
+                    ui.weak("Color Label");
+                    ui.label(lbl);
+                    ui.end_row();
+                }
+
+                let folder_path = cat.folder_display_path(p.folder_id);
+                if !folder_path.is_empty() {
+                    ui.weak("Folder");
+                    ui.label(folder_path);
+                    ui.end_row();
+                }
+            });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong("Camera & EXIF");
+        ui.add_space(4.0);
+
+        egui::Grid::new("exif_grid")
+            .num_columns(2)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                let cam = cat.sym(p.exif.camera_model);
+                if !cam.is_empty() {
+                    ui.weak("Camera");
+                    ui.label(cam);
+                    ui.end_row();
+                }
+                let lens = cat.sym(p.exif.lens);
+                if !lens.is_empty() {
+                    ui.weak("Lens");
+                    ui.label(lens);
+                    ui.end_row();
+                }
+                if let Some(fl) = p.exif.focal_length_mm {
+                    ui.weak("Focal Length");
+                    ui.label(format!("{fl:.0} mm"));
+                    ui.end_row();
+                }
+                if let Some(fnum) = p.exif.f_number() {
+                    ui.weak("Aperture");
+                    ui.label(format!("f/{fnum:.1}"));
+                    ui.end_row();
+                }
+                if let Some(shutter) = p.exif.shutter_display() {
+                    ui.weak("Shutter");
+                    ui.label(shutter);
+                    ui.end_row();
+                }
+                if let Some(iso) = p.exif.iso {
+                    ui.weak("ISO");
+                    ui.label(format!("{iso}"));
+                    ui.end_row();
+                }
+                if let (Some(lat), Some(lon)) = (p.exif.gps_lat, p.exif.gps_lon) {
+                    ui.weak("GPS");
+                    ui.label(format!("{lat:.5}, {lon:.5}"));
+                    ui.end_row();
+                }
+            });
+
+        if !p.keyword_ids.is_empty() {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.strong(format!("Keywords ({})", p.keyword_ids.len()));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for kw_id in &p.keyword_ids {
+                    if let Some(kw) = cat.keywords.get(kw_id) {
+                        ui.label(
+                            egui::RichText::new(format!(" {} ", kw.name))
+                                .background_color(egui::Color32::from_rgb(56, 56, 62)),
+                        );
+                    }
+                }
+            });
+        }
+    });
 }

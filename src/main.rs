@@ -1,4 +1,5 @@
 mod catalog;
+mod config;
 mod filters;
 mod platform;
 mod ui;
