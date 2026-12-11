@@ -1,0 +1,102 @@
+# Default Lightroom Classic (.lrcat) SQL query profile.
+# Designed for easy adaptation when future Lightroom Classic versions bump the catalog schema.
+# You can place an override TOML file in the app's config directory without recompiling.
+
+name = "lightroom-classic-default"
+description = "Standard Lightroom Classic catalog schema (LrC 11 - 15+)"
+
+[compatibility]
+# Tables expected to exist in a standard Lightroom Classic .lrcat database.
+# Checked by `lightroom_light inspect <catalog.lrcat>`.
+required_tables = [
+    "Adobe_variablesTable",
+    "AgLibraryRootFolder",
+    "AgLibraryFolder",
+    "AgLibraryFile",
+    "Adobe_images",
+    "AgLibraryCollection",
+    "AgLibraryCollectionImage",
+]
+
+optional_tables = [
+    "AgHarvestedExifMetadata",
+    "AgInternedExifCameraModel",
+    "AgInternedExifLens",
+    "AgLibraryKeyword",
+    "AgLibraryKeywordImage",
+]
+
+[queries]
+db_version = """
+SELECT value
+FROM Adobe_variablesTable
+WHERE name = 'Adobe_DBVersion'
+LIMIT 1
+"""
+
+root_folders = """
+SELECT id_local, name, absolutePath, COALESCE(relativePathFromCatalog, '')
+FROM AgLibraryRootFolder
+ORDER BY name COLLATE NOCASE
+"""
+
+folders = """
+SELECT id_local, rootFolder, pathFromRoot
+FROM AgLibraryFolder
+ORDER BY pathFromRoot COLLATE NOCASE
+"""
+
+collections = """
+SELECT id_local, parent, name, creationId
+FROM AgLibraryCollection
+WHERE systemOnly = 0
+ORDER BY name COLLATE NOCASE
+"""
+
+collection_images = """
+SELECT collection, image
+FROM AgLibraryCollectionImage
+"""
+
+photos = """
+SELECT
+    i.id_local,
+    i.id_global,
+    f.id_local AS file_id,
+    f.folder AS folder_id,
+    f.baseName,
+    COALESCE(f.extension, ''),
+    COALESCE(i.captureTime, ''),
+    CAST(COALESCE(i.rating, 0) AS INTEGER),
+    CAST(COALESCE(i.pick, 0) AS INTEGER),
+    COALESCE(i.colorLabels, ''),
+    COALESCE(i.fileWidth, 0),
+    COALESCE(i.fileHeight, 0),
+    COALESCE(i.orientation, ''),
+    COALESCE(cam.value, ''),
+    COALESCE(lens.value, ''),
+    exif.focalLength,
+    exif.aperture,
+    exif.shutterSpeed,
+    exif.isoSpeedRating,
+    exif.gpsLatitude,
+    exif.gpsLongitude
+FROM Adobe_images i
+JOIN AgLibraryFile f ON f.id_local = i.rootFile
+LEFT JOIN AgHarvestedExifMetadata exif ON exif.image = i.id_local
+LEFT JOIN AgInternedExifCameraModel cam ON cam.id_local = exif.cameraModelRef
+LEFT JOIN AgInternedExifLens lens ON lens.id_local = exif.lensRef
+ORDER BY i.captureTime DESC, i.id_local DESC
+"""
+
+keywords = """
+SELECT id_local, parent, COALESCE(name, '')
+FROM AgLibraryKeyword
+WHERE COALESCE(name, '') != ''
+ORDER BY name COLLATE NOCASE
+"""
+
+photo_keywords = """
+SELECT image, tag
+FROM AgLibraryKeywordImage
+"""

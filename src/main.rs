@@ -1,0 +1,96 @@
+mod catalog;
+mod filters;
+mod platform;
+mod ui;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use crate::catalog::schema::{SchemaProfile, inspect_catalog};
+
+#[derive(Parser)]
+#[command(
+    name = "lightroom_light",
+    version,
+    about = "Read-only Lightroom Classic catalog browser and quick exporter (macOS Catalina + Apple Silicon)"
+)]
+struct Cli {
+    /// Optional external TOML schema profile override for newer Lightroom Classic versions
+    #[arg(long, global = true)]
+    schema: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Optional .lrcat catalog path to open directly in the GUI
+    catalog: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Inspect a .lrcat file read-only and verify schema compatibility
+    Inspect {
+        /// Path to the .lrcat SQLite database
+        catalog: PathBuf,
+        /// Also print column names for every inspected table
+        #[arg(long)]
+        columns: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let profile = match &cli.schema {
+        Some(path) => SchemaProfile::from_file(path)?,
+        None => SchemaProfile::default_bundled()?,
+    };
+
+    match cli.command {
+        Some(Command::Inspect { catalog, columns }) => {
+            let report = inspect_catalog(&catalog, &profile)?;
+            println!("Catalog:        {}", catalog.display());
+            println!("Schema profile: {} ({})", profile.name, profile.description);
+            println!("Adobe_DBVersion: {}", report.db_version);
+            println!("SQLite version: {}", report.sqlite_version);
+            println!("Total tables:   {}", report.total_tables);
+            println!();
+
+            if report.missing_required_tables.is_empty() {
+                println!("Required tables: OK");
+            } else {
+                println!(
+                    "Missing REQUIRED tables: {}",
+                    report.missing_required_tables.join(", ")
+                );
+            }
+
+            if !report.missing_optional_tables.is_empty() {
+                println!(
+                    "Missing optional tables: {}",
+                    report.missing_optional_tables.join(", ")
+                );
+            }
+
+            println!("\nQuery checks:");
+            for (name, res) in &report.query_checks {
+                match res {
+                    Ok(count) => println!("  [OK]   {name:<20} -> {count} rows"),
+                    Err(err) => println!("  [FAIL] {name:<20} -> {err}"),
+                }
+            }
+
+            if columns {
+                println!("\nInspected table columns:");
+                for (table, cols) in &report.table_columns {
+                    println!("  {table}: {}", cols.join(", "));
+                }
+            }
+
+            Ok(())
+        }
+        None => ui::run_gui(cli.catalog, profile),
+    }
+}
