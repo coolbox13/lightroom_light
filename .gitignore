@@ -29,6 +29,8 @@ Cargo.lock.bak
 *.JPEG
 *.png
 *.PNG
+!assets/icon_1024.png
+!assets/icon_128.png
 *.cr2
 *.CR2
 *.cr3

@@ -12,7 +12,8 @@ Log of completed milestones and implemented features.
   - Output as **JPEG** (configurable quality `60–100%`) or lossless **PNG**, with high-quality Lanczos3 resize presets (`Original`, `2048 px`, `1600 px`, `1080 px`), collision-safe filenames (`_1`, `_2`), persisted last export folder, and optional **Reveal in Finder**.
   - Built-in **HEIC / DNG / NEF** conversion via `Previews.lrdata`, macOS `ImageIO`/`sips`, and embedded RAW JPEG fallback (works even for modern camera RAWs on Catalina 10.15).
   - **Copy Image to Clipboard (`⌘C`):** Instant background render straight to macOS clipboard via `arboard` for pasting directly into Mail, Messages, or WhatsApp.
-- **Standalone macOS `.app` Bundles (`scripts/build_macos.sh`):**
+- **Standalone macOS `.app` Bundles & App Icon (`assets/`, `scripts/build_macos.sh`):**
+  - Designed a custom macOS squircle darkroom aperture icon (`assets/generate_icon.m` → `assets/AppIcon.icns` + embedded `assets/icon_128.png` window/Dock icon).
   - Built and verified both `dist/Lightroom Light (AppleSilicon).app` (`arm64`) and `dist/Lightroom Light (Intel-Catalina).app` (`x86_64`, `minos 10.15`, zero macOS 11+ frameworks).
   - 7/7 unit tests passing, zero compiler warnings.
 

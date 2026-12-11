@@ -37,6 +37,10 @@ build_target() {
   mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
   cp "$bin_path" "$app_dir/Contents/MacOS/$BIN_NAME"
 
+  if [ -f "$ROOT_DIR/assets/AppIcon.icns" ]; then
+    cp "$ROOT_DIR/assets/AppIcon.icns" "$app_dir/Contents/Resources/AppIcon.icns"
+  fi
+
   cat > "$app_dir/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -46,6 +50,8 @@ build_target() {
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>${BIN_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -66,6 +72,7 @@ build_target() {
 </plist>
 EOF
 
+  touch "$app_dir"
   echo "==> Created: $app_dir"
 }
 

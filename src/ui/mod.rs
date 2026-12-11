@@ -25,12 +25,29 @@ use crate::ui::grid::show_thumbnail_grid;
 use crate::ui::loupe::{LoupeState, show_loupe_view};
 use crate::ui::sidebar::{SidebarTab, show_sidebar};
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon_128.png");
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 pub fn run_gui(initial_catalog: Option<PathBuf>, profile: SchemaProfile) -> anyhow::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Lightroom Light (Read-Only)")
+        .with_inner_size([1360.0, 860.0])
+        .with_min_inner_size([860.0, 560.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Lightroom Light (Read-Only)")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([860.0, 560.0]),
+        viewport,
         ..Default::default()
     };
 
