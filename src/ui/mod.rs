@@ -153,6 +153,7 @@ impl LightroomLightApp {
                     self.recompute_filter();
                 }
                 Err(err) => {
+                    tracing::error!(error = %err, "Failed to load catalog");
                     self.error_message = Some(err);
                 }
             }
@@ -261,6 +262,18 @@ impl eframe::App for LightroomLightApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.toggle_value(&mut self.show_inspector, "Inspector");
+                    if ui
+                        .button("Open Log")
+                        .on_hover_text(format!(
+                            "Open debug log: {}",
+                            crate::logging::log_file_path().display()
+                        ))
+                        .clicked()
+                    {
+                        let _ = std::process::Command::new("/usr/bin/open")
+                            .arg(crate::logging::log_file_path())
+                            .spawn();
+                    }
                 });
             });
 

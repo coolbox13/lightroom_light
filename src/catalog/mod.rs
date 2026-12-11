@@ -8,11 +8,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, Row};
+use tracing::{debug, info};
 
 use crate::catalog::interner::StringInterner;
 use crate::catalog::models::{
@@ -142,7 +144,14 @@ pub fn load_catalog_with_progress<F>(
 where
     F: FnMut(LoadProgress),
 {
+    let total_start = Instant::now();
     let use_cache = mode == OpenMode::ForceLocalCache || is_network_volume(source_path);
+    info!(
+        source = %source_path.display(),
+        use_cache,
+        "Loading Lightroom Classic catalog"
+    );
+
     let opened_path = if use_cache {
         sync_to_local_cache(
             source_path,
@@ -157,23 +166,45 @@ where
     let conn = open_readonly_direct(&opened_path)?;
 
     let db_version: String = conn
-        .query_row(&profile.queries.db_version, [], |row| row.get(0))
+        .query_row(&profile.queries.db_version, [], |row| Ok(col_string(row, 0)))
         .unwrap_or_else(|_| "unknown".to_string());
+    debug!(db_version = %db_version, opened = %opened_path.display(), "Catalog opened");
 
     on_progress(LoadProgress::Stage("Loading folders & collections...".into()));
+    let t_fc = Instant::now();
     let root_folders = load_root_folders(&conn, &profile.queries.root_folders)?;
     let folders = load_folders(&conn, &profile.queries.folders)?;
     let collections = load_collections(&conn, &profile.queries.collections)?;
     let collection_images = load_collection_images(&conn, &profile.queries.collection_images)?;
+    debug!(
+        elapsed_ms = t_fc.elapsed().as_millis() as u64,
+        roots = root_folders.len(),
+        folders = folders.len(),
+        collections = collections.len(),
+        "Loaded folders & collections"
+    );
 
     on_progress(LoadProgress::Stage("Loading keywords...".into()));
+    let t_kw = Instant::now();
     let keywords = load_keywords(&conn, &profile.queries.keywords).unwrap_or_default();
     let photo_keywords =
         load_photo_keywords(&conn, &profile.queries.photo_keywords).unwrap_or_default();
+    debug!(
+        elapsed_ms = t_kw.elapsed().as_millis() as u64,
+        keywords = keywords.len(),
+        "Loaded keywords"
+    );
 
     on_progress(LoadProgress::Stage("Loading photos & EXIF...".into()));
+    let t_photos = Instant::now();
     let mut interner = StringInterner::new();
     let mut photos = load_photos(&conn, &profile.queries.photos, &mut interner)?;
+    debug!(
+        elapsed_ms = t_photos.elapsed().as_millis() as u64,
+        photos = photos.len(),
+        interned_strings = interner.len(),
+        "Loaded photos & EXIF"
+    );
 
     for photo in &mut photos {
         if let Some(kw_ids) = photo_keywords.get(&photo.id) {
@@ -185,9 +216,14 @@ where
         "Building folder, collection & date trees for {} photos...",
         photos.len()
     )));
+    let t_trees = Instant::now();
     let folder_tree = build_folder_tree(&root_folders, &folders, &photos);
     let collection_tree = build_collection_tree(&collections, &collection_images);
     let date_tree = build_date_tree(&photos);
+    debug!(
+        elapsed_ms = t_trees.elapsed().as_millis() as u64,
+        "Built sidebar trees"
+    );
 
     let mut format_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -213,6 +249,15 @@ where
         label_counts,
     };
 
+    info!(
+        total_ms = total_start.elapsed().as_millis() as u64,
+        photos = stats.photo_count,
+        folders = stats.folder_count,
+        collections = stats.collection_count,
+        db_version = %db_version,
+        "Catalog load complete"
+    );
+
     Ok(CatalogData {
         source_path: source_path.to_path_buf(),
         opened_path,
@@ -236,10 +281,10 @@ fn load_root_folders(conn: &Connection, sql: &str) -> Result<Vec<RootFolder>> {
     let mut stmt = conn.prepare(sql).context("Preparing root_folders query")?;
     let rows = stmt.query_map([], |row| {
         Ok(RootFolder {
-            id: row.get(0)?,
-            name: row.get(1)?,
-            absolute_path: row.get(2)?,
-            relative_path: row.get(3)?,
+            id: col_i64(row, 0),
+            name: col_string(row, 1),
+            absolute_path: col_string(row, 2),
+            relative_path: col_string(row, 3),
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -250,9 +295,9 @@ fn load_folders(conn: &Connection, sql: &str) -> Result<Vec<Folder>> {
     let mut stmt = conn.prepare(sql).context("Preparing folders query")?;
     let rows = stmt.query_map([], |row| {
         Ok(Folder {
-            id: row.get(0)?,
-            root_folder_id: row.get(1)?,
-            path_from_root: row.get(2)?,
+            id: col_i64(row, 0),
+            root_folder_id: col_i64(row, 1),
+            path_from_root: col_string(row, 2),
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -262,11 +307,11 @@ fn load_folders(conn: &Connection, sql: &str) -> Result<Vec<Folder>> {
 fn load_collections(conn: &Connection, sql: &str) -> Result<Vec<Collection>> {
     let mut stmt = conn.prepare(sql).context("Preparing collections query")?;
     let rows = stmt.query_map([], |row| {
-        let creation_id: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+        let creation_id = col_string(row, 3);
         Ok(Collection {
-            id: row.get(0)?,
-            parent_id: row.get(1)?,
-            name: row.get(2)?,
+            id: col_i64(row, 0),
+            parent_id: col_opt_i64(row, 1),
+            name: col_string(row, 2),
             kind: CollectionKind::from_creation_id(&creation_id),
             creation_id,
         })
@@ -280,7 +325,7 @@ fn load_collection_images(conn: &Connection, sql: &str) -> Result<HashMap<i64, V
         .prepare(sql)
         .context("Preparing collection_images query")?;
     let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
-    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+    let rows = stmt.query_map([], |row| Ok((col_i64(row, 0), col_i64(row, 1))))?;
     for row in rows {
         let (collection_id, image_id) = row?;
         map.entry(collection_id).or_default().push(image_id);
@@ -293,9 +338,9 @@ fn load_keywords(conn: &Connection, sql: &str) -> Result<HashMap<i64, Keyword>> 
     let mut map = HashMap::new();
     let rows = stmt.query_map([], |row| {
         Ok(Keyword {
-            id: row.get(0)?,
-            parent_id: row.get(1)?,
-            name: row.get(2)?,
+            id: col_i64(row, 0),
+            parent_id: col_opt_i64(row, 1),
+            name: col_string(row, 2),
         })
     })?;
     for kw in rows {
@@ -310,7 +355,7 @@ fn load_photo_keywords(conn: &Connection, sql: &str) -> Result<HashMap<i64, Vec<
         .prepare(sql)
         .context("Preparing photo_keywords query")?;
     let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
-    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+    let rows = stmt.query_map([], |row| Ok((col_i64(row, 0), col_i64(row, 1))))?;
     for row in rows {
         let (image_id, kw_id) = row?;
         map.entry(image_id).or_default().push(kw_id);
@@ -328,8 +373,8 @@ fn load_photos(
     let mut out = Vec::with_capacity(65_536);
 
     while let Some(row) = rows.next()? {
-        let base_name: String = row.get(4)?;
-        let extension: String = row.get(5)?;
+        let base_name = col_string(row, 4);
+        let extension = col_string(row, 5);
         let filename = if extension.is_empty() {
             base_name
         } else {
@@ -337,43 +382,43 @@ fn load_photos(
         };
         let ext_sym = interner.intern(&extension.to_ascii_uppercase());
 
-        let capture_time: String = row.get(6)?;
-        let rating_raw: i64 = row.get(7)?;
-        let pick_raw: i64 = row.get(8)?;
-        let color_label_raw: String = row.get(9)?;
+        let capture_time = col_string(row, 6);
+        let rating_raw = col_i64(row, 7);
+        let pick_raw = col_i64(row, 8);
+        let color_label_raw = col_string(row, 9);
         let color_label = interner.intern(color_label_raw.trim());
 
-        let width: i64 = row.get(10)?;
-        let height: i64 = row.get(11)?;
-        let orientation_raw: String = row.get(12)?;
+        let width = col_i64(row, 10);
+        let height = col_i64(row, 11);
+        let orientation_raw = col_string(row, 12);
         let orientation = interner.intern(&orientation_raw);
 
-        let copy_name: String = row.get(13)?;
-        let pyramid_raw: String = row.get(14)?;
+        let copy_name = col_string(row, 13);
+        let pyramid_raw = col_string(row, 14);
         let pyramid_id_cache = if pyramid_raw.is_empty() || pyramid_raw == "none" {
             None
         } else {
             Some(pyramid_raw)
         };
-        let aspect_ratio: Option<f64> = row.get(15)?;
+        let aspect_ratio = col_opt_f64(row, 15);
 
-        let camera_raw: String = row.get(16)?;
-        let lens_raw: String = row.get(17)?;
+        let camera_raw = col_string(row, 16);
+        let lens_raw = col_string(row, 17);
         let camera_model = interner.intern(camera_raw.trim());
         let lens = interner.intern(lens_raw.trim());
 
-        let focal_length_mm: Option<f64> = row.get(18)?;
-        let aperture_apex: Option<f64> = row.get(19)?;
-        let shutter_apex: Option<f64> = row.get(20)?;
-        let iso_raw: Option<f64> = row.get(21)?;
-        let gps_lat: Option<f64> = row.get(22)?;
-        let gps_lon: Option<f64> = row.get(23)?;
+        let focal_length_mm = col_opt_f64(row, 18);
+        let aperture_apex = col_opt_f64(row, 19);
+        let shutter_apex = col_opt_f64(row, 20);
+        let iso_raw = col_opt_f64(row, 21);
+        let gps_lat = col_opt_f64(row, 22);
+        let gps_lon = col_opt_f64(row, 23);
 
         out.push(PhotoRecord {
-            id: row.get(0)?,
-            id_global: row.get(1)?,
-            file_id: row.get(2)?,
-            folder_id: row.get(3)?,
+            id: col_i64(row, 0),
+            id_global: col_string(row, 1),
+            file_id: col_i64(row, 2),
+            folder_id: col_i64(row, 3),
             filename,
             extension_upper: ext_sym,
             capture_time,
@@ -401,6 +446,48 @@ fn load_photos(
     }
 
     Ok(out)
+}
+
+/// Resilient SQLite value readers: Lightroom Classic (Lua-backed) frequently stores
+/// integer fields like `fileWidth`, `rating`, and `pick` as SQLite `REAL` (`f64`).
+fn col_opt_i64(row: &Row<'_>, idx: usize) -> Option<i64> {
+    match row.get_ref(idx).ok()? {
+        ValueRef::Null => None,
+        ValueRef::Integer(i) => Some(i),
+        ValueRef::Real(f) if f.is_finite() => Some(f.round() as i64),
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i64),
+        _ => None,
+    }
+}
+
+fn col_i64(row: &Row<'_>, idx: usize) -> i64 {
+    col_opt_i64(row, idx).unwrap_or(0)
+}
+
+fn col_opt_f64(row: &Row<'_>, idx: usize) -> Option<f64> {
+    match row.get_ref(idx).ok()? {
+        ValueRef::Null => None,
+        ValueRef::Real(f) if f.is_finite() => Some(f),
+        ValueRef::Integer(i) => Some(i as f64),
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
+fn col_string(row: &Row<'_>, idx: usize) -> String {
+    match row.get_ref(idx) {
+        Ok(ValueRef::Text(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+        Ok(ValueRef::Integer(i)) => i.to_string(),
+        Ok(ValueRef::Real(f)) => f.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
