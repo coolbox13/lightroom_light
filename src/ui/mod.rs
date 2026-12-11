@@ -1,4 +1,6 @@
 mod filter_bar;
+mod grid;
+mod loupe;
 mod sidebar;
 
 use std::path::PathBuf;
@@ -12,14 +14,17 @@ use crate::catalog::schema::SchemaProfile;
 use crate::catalog::{LoadProgress, OpenMode, load_catalog_with_progress};
 use crate::config::AppConfig;
 use crate::filters::{FilterContext, FilterState, SidebarScope};
+use crate::previews::cache::PreviewManager;
 use crate::ui::filter_bar::show_filter_bar;
+use crate::ui::grid::show_thumbnail_grid;
+use crate::ui::loupe::{LoupeState, show_loupe_view};
 use crate::ui::sidebar::{SidebarTab, show_sidebar};
 
 pub fn run_gui(initial_catalog: Option<PathBuf>, profile: SchemaProfile) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Lightroom Light (Read-Only)")
-            .with_inner_size([1320.0, 840.0])
+            .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
@@ -46,6 +51,13 @@ fn configure_darkroom_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Grid,
+    List,
+    Loupe,
+}
+
 enum LoadMessage {
     Progress(LoadProgress),
     Finished(Result<CatalogData, String>),
@@ -62,11 +74,16 @@ struct LightroomLightApp {
     profile: SchemaProfile,
     config: AppConfig,
     catalog: Option<CatalogData>,
+    previews: Option<PreviewManager>,
     loading: Option<LoadingJob>,
     error_message: Option<String>,
     filter_state: FilterState,
     filtered_indices: Vec<usize>,
     selected_pos: Option<usize>,
+    view_mode: ViewMode,
+    thumb_size: f32,
+    grid_columns: usize,
+    loupe_state: LoupeState,
     show_inspector: bool,
     sidebar_tab: SidebarTab,
     sidebar_filter: String,
@@ -78,11 +95,16 @@ impl LightroomLightApp {
             profile,
             config: AppConfig::load(),
             catalog: None,
+            previews: None,
             loading: None,
             error_message: None,
             filter_state: FilterState::default(),
             filtered_indices: Vec::new(),
             selected_pos: None,
+            view_mode: ViewMode::Grid,
+            thumb_size: 185.0,
+            grid_columns: 4,
+            loupe_state: LoupeState::default(),
             show_inspector: true,
             sidebar_tab: SidebarTab::Folders,
             sidebar_filter: String::new(),
@@ -113,7 +135,7 @@ impl LightroomLightApp {
         self.error_message = None;
     }
 
-    fn poll_loading(&mut self) {
+    fn poll_loading(&mut self, ctx: &egui::Context) {
         let mut finished_result: Option<Result<CatalogData, String>> = None;
 
         if let Some(job) = &mut self.loading {
@@ -125,7 +147,8 @@ impl LightroomLightApp {
                     }) => {
                         let copied_mb = copied_bytes as f64 / (1024.0 * 1024.0);
                         let total_mb = total_bytes.max(1) as f64 / (1024.0 * 1024.0);
-                        job.copy_fraction = Some((copied_bytes as f64 / total_bytes.max(1) as f64) as f32);
+                        job.copy_fraction =
+                            Some((copied_bytes as f64 / total_bytes.max(1) as f64) as f32);
                         job.status_text = format!(
                             "Copying catalog from network share to local cache: {copied_mb:.0} / {total_mb:.0} MB"
                         );
@@ -146,10 +169,13 @@ impl LightroomLightApp {
             match res {
                 Ok(data) => {
                     self.config.record_recent_catalog(&data.source_path);
+                    let preview_mgr = PreviewManager::new(data.preview_index.clone(), ctx.clone());
+                    self.previews = Some(preview_mgr);
                     self.catalog = Some(data);
                     self.error_message = None;
                     self.filter_state.reset_all();
                     self.selected_pos = None;
+                    self.view_mode = ViewMode::Grid;
                     self.recompute_filter();
                 }
                 Err(err) => {
@@ -174,6 +200,9 @@ impl LightroomLightApp {
         self.filtered_indices = pipeline.filter_indices(&cat.photos, &ctx);
         if self.filtered_indices.is_empty() {
             self.selected_pos = None;
+            if self.view_mode == ViewMode::Loupe {
+                self.view_mode = ViewMode::Grid;
+            }
         } else if let Some(pos) = self.selected_pos {
             if pos >= self.filtered_indices.len() {
                 self.selected_pos = Some(self.filtered_indices.len() - 1);
@@ -185,31 +214,76 @@ impl LightroomLightApp {
         let pos = self.selected_pos?;
         self.filtered_indices.get(pos).copied()
     }
+
+    fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        if self.filtered_indices.is_empty() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let max_idx = self.filtered_indices.len() - 1;
+
+        match self.view_mode {
+            ViewMode::Loupe => {
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::G)) {
+                    self.view_mode = ViewMode::Grid;
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| (p + 1).min(max_idx)));
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| p.saturating_sub(1)));
+                } else if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+                    self.loupe_state.zoom_1_to_1 = !self.loupe_state.zoom_1_to_1;
+                    self.loupe_state.pan_offset = egui::Vec2::ZERO;
+                }
+            }
+            ViewMode::Grid => {
+                let cols = self.grid_columns.max(1);
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| (p + 1).min(max_idx)));
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| p.saturating_sub(1)));
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    self.selected_pos =
+                        Some(self.selected_pos.map_or(0, |p| (p + cols).min(max_idx)));
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    self.selected_pos =
+                        Some(self.selected_pos.map_or(0, |p| p.saturating_sub(cols)));
+                } else if ctx.input(|i| {
+                    i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                }) {
+                    if self.selected_pos.is_none() {
+                        self.selected_pos = Some(0);
+                    }
+                    self.view_mode = ViewMode::Loupe;
+                }
+            }
+            ViewMode::List => {
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| (p + 1).min(max_idx)));
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    self.selected_pos = Some(self.selected_pos.map_or(0, |p| p.saturating_sub(1)));
+                } else if ctx.input(|i| {
+                    i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                }) {
+                    if self.selected_pos.is_none() {
+                        self.selected_pos = Some(0);
+                    }
+                    self.view_mode = ViewMode::Loupe;
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for LightroomLightApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_loading();
-
         let ctx = ui.ctx().clone();
+        self.poll_loading(&ctx);
+        if let Some(previews) = &mut self.previews {
+            previews.begin_frame(&ctx);
+        }
+        self.handle_keyboard(&ctx);
+
         let mut filter_changed = false;
         let mut pending_open: Option<(PathBuf, OpenMode)> = None;
-
-        // Keyboard up/down navigation when a list item is selected
-        if !self.filtered_indices.is_empty() && !ctx.egui_wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                self.selected_pos = Some(match self.selected_pos {
-                    Some(p) => (p + 1).min(self.filtered_indices.len() - 1),
-                    None => 0,
-                });
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                self.selected_pos = Some(match self.selected_pos {
-                    Some(p) => p.saturating_sub(1),
-                    None => 0,
-                });
-            }
-        }
 
         // Top toolbar
         egui::Panel::top("toolbar").show(ui, |ui| {
@@ -258,6 +332,31 @@ impl eframe::App for LightroomLightApp {
                     {
                         pending_open = Some((source, OpenMode::ForceLocalCache));
                     }
+
+                    ui.separator();
+                    ui.selectable_value(&mut self.view_mode, ViewMode::Grid, "Grid");
+                    ui.selectable_value(&mut self.view_mode, ViewMode::List, "List");
+                    if ui
+                        .selectable_label(self.view_mode == ViewMode::Loupe, "Loupe")
+                        .clicked()
+                    {
+                        if self.selected_pos.is_none() && !self.filtered_indices.is_empty() {
+                            self.selected_pos = Some(0);
+                        }
+                        if self.selected_pos.is_some() {
+                            self.view_mode = ViewMode::Loupe;
+                        }
+                    }
+
+                    if self.view_mode == ViewMode::Grid {
+                        ui.separator();
+                        ui.label("Size:");
+                        ui.spacing_mut().slider_width = 90.0;
+                        ui.add(
+                            egui::Slider::new(&mut self.thumb_size, 110.0..=300.0)
+                                .show_value(false),
+                        );
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -298,12 +397,18 @@ impl eframe::App for LightroomLightApp {
                         SidebarScope::DatePrefix { label, .. } => format!("Date: {label}"),
                     };
                     let mode_tag = if cat.via_local_cache {
-                        "CACHED COPY"
+                        "CACHED"
                     } else {
                         "DIRECT READ-ONLY"
                     };
+                    let preview_tag = match &self.previews {
+                        Some(pm) if pm.has_preview_index() => {
+                            format!("Previews.lrdata: {} indexed", pm.preview_index_count())
+                        }
+                        _ => "No Previews.lrdata (using originals if mounted)".to_string(),
+                    };
                     ui.label(format!(
-                        "{}  |  LrC DB v{}  |  {}  |  Showing {} of {} photos  |  {} folders  |  {} collections  |  {}",
+                        "{}  |  LrC DB v{}  |  {}  |  Showing {} of {}  |  {}  |  {}",
                         cat.source_path
                             .file_name()
                             .and_then(|s| s.to_str())
@@ -312,8 +417,7 @@ impl eframe::App for LightroomLightApp {
                         scope_label,
                         self.filtered_indices.len(),
                         cat.stats.photo_count,
-                        cat.stats.folder_count,
-                        cat.stats.collection_count,
+                        preview_tag,
                         mode_tag,
                     ));
                 } else {
@@ -344,11 +448,17 @@ impl eframe::App for LightroomLightApp {
                     )) {
                         self.config.path_remapper.set_override(orig_root, &new_dir);
                         self.config.save();
+                        if let Some(pm) = &mut self.previews {
+                            pm.clear_unavailable_cache();
+                        }
                     }
                 }
                 if let Some(orig_root) = action.clear_remap_requested {
                     self.config.path_remapper.clear_override(&orig_root);
                     self.config.save();
+                    if let Some(pm) = &mut self.previews {
+                        pm.clear_unavailable_cache();
+                    }
                 }
             });
 
@@ -395,7 +505,7 @@ impl eframe::App for LightroomLightApp {
                 return;
             }
 
-            if let Some(cat) = &self.catalog {
+            if let (Some(cat), Some(previews)) = (&self.catalog, &mut self.previews) {
                 if self.filtered_indices.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.label("No photos match the current scope and filters.");
@@ -403,60 +513,96 @@ impl eframe::App for LightroomLightApp {
                     return;
                 }
 
-                // Header row
-                ui.horizontal(|ui| {
-                    ui.strong(format!(
-                        "Photographs ({}) — virtualized list (Phase 3 adds thumbnail grid + loupe)",
-                        self.filtered_indices.len()
-                    ));
-                });
-                ui.separator();
-
-                let row_height = 24.0;
-                let total_rows = self.filtered_indices.len();
-                egui::ScrollArea::vertical()
-                    .id_salt("photo_list_scroll")
-                    .show_rows(ui, row_height, total_rows, |ui, range| {
-                        for pos in range {
-                            let photo_idx = self.filtered_indices[pos];
-                            let photo = &cat.photos[photo_idx];
-                            let selected = self.selected_pos == Some(pos);
-
-                            let ext = cat.sym(photo.extension_upper);
-                            let cam = cat.sym(photo.exif.camera_model);
-                            let flag_icon = match photo.pick {
-                                PickFlag::Picked => "⚑ ",
-                                PickFlag::Rejected => "✕ ",
-                                PickFlag::Unflagged => "  ",
-                            };
-                            let stars = if photo.rating > 0 {
-                                format!("{}★", photo.rating)
-                            } else {
-                                "  ".to_string()
-                            };
-                            let copy_suffix = if photo.copy_name.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" [{}]", photo.copy_name)
-                            };
-                            let line = format!(
-                                "{flag_icon}{:<32}  {:<19}  {:<4}  {:<5}  {}{}",
-                                photo.filename,
-                                photo.capture_time.get(0..19).unwrap_or(&photo.capture_time),
-                                stars,
-                                ext,
-                                cam,
-                                copy_suffix
-                            );
-
-                            if ui
-                                .selectable_label(selected, egui::RichText::new(line).monospace())
-                                .clicked()
-                            {
-                                self.selected_pos = Some(pos);
-                            }
+                match self.view_mode {
+                    ViewMode::Grid => {
+                        let action = show_thumbnail_grid(
+                            ui,
+                            cat,
+                            &self.filtered_indices,
+                            &mut self.selected_pos,
+                            self.thumb_size,
+                            &self.config.path_remapper,
+                            previews,
+                        );
+                        self.grid_columns = action.columns;
+                        if let Some(pos) = action.open_loupe_pos {
+                            self.selected_pos = Some(pos);
+                            self.view_mode = ViewMode::Loupe;
                         }
-                    });
+                    }
+                    ViewMode::Loupe => {
+                        let pos = self.selected_pos.unwrap_or(0);
+                        let action = show_loupe_view(
+                            ui,
+                            cat,
+                            &self.filtered_indices,
+                            pos,
+                            &mut self.loupe_state,
+                            &self.config.path_remapper,
+                            previews,
+                        );
+                        if action.exit_to_grid {
+                            self.view_mode = ViewMode::Grid;
+                        } else if action.step_delta != 0 {
+                            let next = (pos as isize + action.step_delta)
+                                .clamp(0, (self.filtered_indices.len() - 1) as isize)
+                                as usize;
+                            self.selected_pos = Some(next);
+                        }
+                    }
+                    ViewMode::List => {
+                        let row_height = 24.0;
+                        let total_rows = self.filtered_indices.len();
+                        egui::ScrollArea::vertical()
+                            .id_salt("photo_list_scroll")
+                            .show_rows(ui, row_height, total_rows, |ui, range| {
+                                for pos in range {
+                                    let photo_idx = self.filtered_indices[pos];
+                                    let photo = &cat.photos[photo_idx];
+                                    let selected = self.selected_pos == Some(pos);
+
+                                    let ext = cat.sym(photo.extension_upper);
+                                    let cam = cat.sym(photo.exif.camera_model);
+                                    let flag_icon = match photo.pick {
+                                        PickFlag::Picked => "⚑ ",
+                                        PickFlag::Rejected => "✕ ",
+                                        PickFlag::Unflagged => "  ",
+                                    };
+                                    let stars = if photo.rating > 0 {
+                                        format!("{}★", photo.rating)
+                                    } else {
+                                        "  ".to_string()
+                                    };
+                                    let copy_suffix = if photo.copy_name.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" [{}]", photo.copy_name)
+                                    };
+                                    let line = format!(
+                                        "{flag_icon}{:<32}  {:<19}  {:<4}  {:<5}  {}{}",
+                                        photo.filename,
+                                        photo.capture_time.get(0..19).unwrap_or(&photo.capture_time),
+                                        stars,
+                                        ext,
+                                        cam,
+                                        copy_suffix
+                                    );
+
+                                    let resp = ui.selectable_label(
+                                        selected,
+                                        egui::RichText::new(line).monospace(),
+                                    );
+                                    if resp.clicked() {
+                                        self.selected_pos = Some(pos);
+                                    }
+                                    if resp.double_clicked() {
+                                        self.selected_pos = Some(pos);
+                                        self.view_mode = ViewMode::Loupe;
+                                    }
+                                }
+                            });
+                    }
+                }
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {

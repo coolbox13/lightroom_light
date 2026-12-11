@@ -42,8 +42,9 @@ impl AppConfig {
     }
 
     pub fn record_recent_catalog(&mut self, catalog_path: &Path) {
-        self.recent_catalogs.retain(|p| p != catalog_path);
-        self.recent_catalogs.insert(0, catalog_path.to_path_buf());
+        let canonical = fs::canonicalize(catalog_path).unwrap_or_else(|_| catalog_path.to_path_buf());
+        self.recent_catalogs.retain(|p| p != &canonical);
+        self.recent_catalogs.insert(0, canonical);
         self.recent_catalogs.truncate(MAX_RECENT_CATALOGS);
         self.save();
     }

@@ -60,3 +60,21 @@ Record of key decisions and their rationale so future changes stay consistent.
   2. Intern repeated strings (`extension`, `camera_model`, `lens`, `color_label`) and build hierarchical folder/collection trees efficiently for 270k+ photos, 6,700+ folders, and 4,200+ collections.
 - **Rationale:** Real backup inspection (`Adobe_DBVersion 1504001`, Lightroom Classic 15.4) revealed a 2.3 GB `.lrcat` with 269,427 photos, 6,710 folders, 4,283 collections, and 3,446 keywords.
 
+## ADR-009: LrC 13.3–15.4 Split-Level Preview Format & Orientation Handling
+- **Date:** 2026-12-11
+- **Status:** Accepted
+- **Decision:** Support Lightroom Classic's multi-tier preview layout natively:
+  1. Modern LrC 13.3–15.4 split-level plain JPEGs (`<uuid>-<digest>_<longDimension>`) indexed via `previews.db` (`ImageCacheEntry` + `PyramidLevel`).
+  2. Legacy `AgHg` `.lrprev` container fallback (`level_N` chunks).
+  3. `root-pixels.db` (`RootPixels.jpegData`) tiny preview fallback.
+  4. Original file fallback (JPEG/PNG direct, embedded JPEG extraction for `.NEF`/`.DNG`, and macOS `/usr/bin/sips` for `.HEIC`/RAW).
+  5. Apply Lightroom's 2-letter corner orientation (`AB`, `DA`, `BC`, `CD`, etc.) on decode, because preview JPEGs are stored unrotated on disk.
+- **Rationale:** Verified against the real `Lightroom Catalog-v13-4 Previews.lrdata` (`StoreInfo version = 13.0`), giving instant 320px grid thumbnails and 1440–2880px Loupe views with all Lightroom edits baked in, at minimal CPU/GPU/RAM footprint.
+
+## ADR-010: Zero-Sidecar Read-Only SQLite Opening (`immutable=1` When Idle)
+- **Date:** 2026-12-11
+- **Status:** Accepted
+- **Decision:** Open SQLite catalogs and `previews.db` via `file:...?mode=ro&immutable=1` whenever no non-empty `-wal` file is present, and fall back to standard `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` if an active WAL exists.
+- **Rationale:** Prevents SQLite from creating `-shm` shared-memory files alongside read-only/closed `.lrcat` catalogs or failing on read-only mounted volumes.
+
+

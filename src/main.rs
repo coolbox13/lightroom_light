@@ -3,6 +3,7 @@ mod config;
 mod filters;
 mod logging;
 mod platform;
+mod previews;
 mod ui;
 
 use std::path::PathBuf;

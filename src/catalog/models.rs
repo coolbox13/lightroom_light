@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::catalog::interner::{StringInterner, Sym};
+use crate::catalog::paths::PathRemapper;
 use crate::catalog::trees::{CollectionTreeNode, DateYearNode, FolderTreeNode};
+use crate::previews::index::PreviewIndex;
 
 #[derive(Debug, Clone)]
 pub struct CatalogData {
@@ -23,11 +26,26 @@ pub struct CatalogData {
     pub keywords: HashMap<i64, Keyword>,
     pub photos: Vec<PhotoRecord>,
     pub stats: CatalogStats,
+    pub preview_index: Option<Arc<PreviewIndex>>,
 }
 
 impl CatalogData {
     pub fn sym(&self, sym: Sym) -> &str {
         self.interner.resolve(sym)
+    }
+
+    /// Resolves the original media file path on disk using `PathRemapper`.
+    pub fn resolve_original_path(&self, photo: &PhotoRecord, remapper: &PathRemapper) -> Option<PathBuf> {
+        let folder = self.folders_by_id.get(&photo.folder_id)?;
+        let root = self
+            .root_folders
+            .iter()
+            .find(|r| r.id == folder.root_folder_id)?;
+        Some(remapper.resolve_photo_path(
+            &root.absolute_path,
+            &folder.path_from_root,
+            &photo.filename,
+        ))
     }
 
     /// Formats the folder path for a given `folder_id` (e.g. `Lightroom / 2024/07/2024-07-14`).

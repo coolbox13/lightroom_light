@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -24,6 +25,7 @@ use crate::catalog::models::{
 use crate::catalog::schema::SchemaProfile;
 use crate::catalog::trees::{build_collection_tree, build_date_tree, build_folder_tree};
 use crate::platform::is_network_volume;
+use crate::previews::index::PreviewIndex;
 
 #[derive(Debug, Clone)]
 pub enum LoadProgress {
@@ -40,17 +42,52 @@ pub enum OpenMode {
 }
 
 /// Opens a SQLite file directly in strict read-only mode (never creates or mutates the file).
+/// Uses `immutable=1` when no active non-empty `-wal` sidecar exists so SQLite never creates `-shm`.
 pub fn open_readonly_direct(db_path: &Path) -> Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(db_path, flags).with_context(|| {
-        format!(
-            "Failed to open SQLite catalog read-only: {}",
-            db_path.display()
-        )
-    })?;
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let has_active_wal = fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+
+    let conn = if !has_active_wal {
+        let uri = sqlite_readonly_immutable_uri(db_path);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        Connection::open_with_flags(&uri, flags).with_context(|| {
+            format!(
+                "Failed to open SQLite database read-only (immutable): {}",
+                db_path.display()
+            )
+        })?
+    } else {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        Connection::open_with_flags(db_path, flags).with_context(|| {
+            format!(
+                "Failed to open SQLite database read-only: {}",
+                db_path.display()
+            )
+        })?
+    };
+
     conn.execute_batch("PRAGMA query_only = ON;")
         .context("Failed to enforce PRAGMA query_only = ON")?;
     Ok(conn)
+}
+
+fn sqlite_readonly_immutable_uri(path: &Path) -> String {
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = abs.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for b in raw.bytes() {
+        match b {
+            b'?' => encoded.push_str("%3F"),
+            b'#' => encoded.push_str("%23"),
+            b'%' => encoded.push_str("%25"),
+            _ => encoded.push(b as char),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
 }
 
 /// Copies `source_db` into `~/Library/Caches/.../catalogs/` if missing or if size/mtime changed,
@@ -249,11 +286,15 @@ where
         label_counts,
     };
 
+    on_progress(LoadProgress::Stage("Indexing Previews.lrdata...".into()));
+    let preview_index = PreviewIndex::discover_and_load(source_path).map(Arc::new);
+
     info!(
         total_ms = total_start.elapsed().as_millis() as u64,
         photos = stats.photo_count,
         folders = stats.folder_count,
         collections = stats.collection_count,
+        previews_indexed = preview_index.as_ref().map(|p| p.entries.len()).unwrap_or(0),
         db_version = %db_version,
         "Catalog load complete"
     );
@@ -274,6 +315,7 @@ where
         keywords,
         photos,
         stats,
+        preview_index,
     })
 }
 
