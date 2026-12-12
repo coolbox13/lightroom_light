@@ -48,3 +48,9 @@ Cargo.lock.bak
 *.swo
 .vscode/
 .idea/
+
+# Local project planning & tracking notes
+/next.md
+/project-plan.md
+/backlog.md
+/shipped.md
