@@ -22,7 +22,8 @@ Log of completed milestones and implemented features.
   - **Filename Templates (`{orig_name}`, `{date}`, `{year}`, `{month}`, `{seq}`):** Live output preview in the Export dialog.
   - **Configurable Export Presets:** Built-in presets (*WhatsApp/Email 1600px*, *Full Preview JPEG 90%*, *Original to JPEG 2048px*) + Save/Delete persisted in `config.toml`.
   - **Batch Export with Live Progress Bar & Cancel:** Exports multi-selected photos on a background thread with `AtomicBool` cancellation.
-- **Distribution, Preferences & In-App Diagnostics (`src/ui/schema_dialog.rs`, `src/ui/preferences.rs`, `scripts/build_macos.sh`):**
+- **Distribution, Preferences & In-App Diagnostics (`src/ui/schema_dialog.rs`, `src/ui/preferences.rs`, `src/ui/fonts.rs`, `scripts/build_macos.sh`):**
+  - **macOS Native Symbol & Unicode Fallback Fonts (`src/ui/fonts.rs`):** Loads `/System/Library/Fonts/Apple Symbols.ttf`, `Geneva.ttf`, `Arial Unicode.ttf`, and `Monaco.ttf` behind `egui`'s primary fonts so all macOS UI glyphs (`⌘`, `★`, `⚑`, `✓`, `✗`, `✕`, `▾`, `▴`, `◀`, `▶`, `⇄`, `●`) and international filenames render crisply with zero missing-glyph tofu boxes (`□`), verified by automated glyph-coverage unit test.
   - **In-App Schema Compatibility Report (`Schema` button):** Displays `Adobe_DBVersion`, SQLite version, table checks, query row counts, and expandable column details.
   - **Preferences Modal (`⌘,`):** Theme toggle, cache directory disk usage readout, target cache limit slider, **Clear Cache Now**, and **Reveal Cache in Finder**.
   - **Universal Binary (`lipo`):** `scripts/build_macos.sh` now builds `AppleSilicon`, `Intel-Catalina` (`minos 10.15`), and `Universal` (`arm64 + x86_64`) `.app` bundles.

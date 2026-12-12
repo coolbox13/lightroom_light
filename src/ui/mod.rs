@@ -1,6 +1,7 @@
 mod compare;
 mod export_dialog;
 mod filter_bar;
+mod fonts;
 mod grid;
 mod loupe;
 mod preferences;
@@ -67,6 +68,7 @@ pub fn run_gui(initial_catalog: Option<PathBuf>, profile: SchemaProfile) -> anyh
         "Lightroom Light",
         options,
         Box::new(move |cc| {
+            fonts::configure_fonts(&cc.egui_ctx);
             let mut app = LightroomLightApp::new(profile);
             apply_theme(&cc.egui_ctx, app.config.theme);
             if let Some(path) = initial_catalog {
