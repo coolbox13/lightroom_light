@@ -5,7 +5,7 @@ APP_NAME="Lightroom Light"
 BIN_NAME="lightroom_light"
 BUNDLE_ID="local.lightroom-light.app"
 VERSION="0.2.0"
-MIN_MACOS="10.15"
+MIN_MACOS="10.13"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
@@ -14,6 +14,7 @@ mkdir -p "$DIST_DIR"
 write_app_bundle() {
   local bin_path="$1"
   local arch_label="$2"
+  local min_os="$3"
   local app_dir="$DIST_DIR/${APP_NAME} (${arch_label}).app"
 
   rm -rf "$app_dir"
@@ -48,7 +49,7 @@ write_app_bundle() {
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>${MIN_MACOS}</string>
+  <string>${min_os}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
@@ -68,23 +69,26 @@ compile_target() {
   cargo build --release --target "$target" --manifest-path "$ROOT_DIR/Cargo.toml"
 
   local bin_path="$ROOT_DIR/target/$target/release/$BIN_NAME"
-  echo "==> Verifying macOS deployment target (minos) for $target:"
+  echo "==> Verifying macOS deployment target for $target:"
   otool -l "$bin_path" | /usr/bin/grep -A 4 -E "LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX" || true
 
   if [ "$target" = "x86_64-apple-darwin" ]; then
-    echo "==> Checking x86_64 binary has no macOS 11+ only frameworks (Catalina 10.15 guard):"
+    echo "==> Checking x86_64 binary has no macOS 11+ only frameworks (High Sierra / Mojave / Catalina guard):"
     if otool -L "$bin_path" | /usr/bin/grep -q "UniformTypeIdentifiers"; then
-      echo "ERROR: UniformTypeIdentifiers.framework linked! This breaks macOS 10.15 Catalina." >&2
+      echo "ERROR: UniformTypeIdentifiers.framework linked! This breaks macOS 10.13-10.15." >&2
       exit 1
     fi
   fi
 }
 
-build_target() {
-  local target="$1"
-  local arch_label="$2"
-  compile_target "$target"
-  write_app_bundle "$ROOT_DIR/target/$target/release/$BIN_NAME" "$arch_label"
+build_arm64() {
+  compile_target "aarch64-apple-darwin"
+  write_app_bundle "$ROOT_DIR/target/aarch64-apple-darwin/release/$BIN_NAME" "AppleSilicon" "11.0"
+}
+
+build_x86_64() {
+  compile_target "x86_64-apple-darwin"
+  write_app_bundle "$ROOT_DIR/target/x86_64-apple-darwin/release/$BIN_NAME" "Intel-x86_64" "$MIN_MACOS"
 }
 
 build_universal() {
@@ -99,28 +103,48 @@ build_universal() {
   lipo -create -output "$uni_bin" "$arm_bin" "$x86_bin"
   lipo -info "$uni_bin"
 
-  write_app_bundle "$uni_bin" "Universal"
+  write_app_bundle "$uni_bin" "Universal" "$MIN_MACOS"
   rm -f "$uni_bin"
+}
+
+package_zips() {
+  echo "==> Creating GitHub Release ZIP archives in $DIST_DIR..."
+  (
+    cd "$DIST_DIR"
+    rm -f "Lightroom-Light-v${VERSION}-Universal.zip" \
+          "Lightroom-Light-v${VERSION}-AppleSilicon-arm64.zip" \
+          "Lightroom-Light-v${VERSION}-Intel-x86_64.zip"
+    ditto -c -k --sequesterRsrc --keepParent "${APP_NAME} (Universal).app" "Lightroom-Light-v${VERSION}-Universal.zip"
+    ditto -c -k --sequesterRsrc --keepParent "${APP_NAME} (AppleSilicon).app" "Lightroom-Light-v${VERSION}-AppleSilicon-arm64.zip"
+    ditto -c -k --sequesterRsrc --keepParent "${APP_NAME} (Intel-x86_64).app" "Lightroom-Light-v${VERSION}-Intel-x86_64.zip"
+    ls -lh "Lightroom-Light-v${VERSION}-"*.zip
+  )
 }
 
 TARGET_ARG="${1:-all}"
 case "$TARGET_ARG" in
   arm64|m1)
-    build_target "aarch64-apple-darwin" "AppleSilicon"
+    build_arm64
     ;;
   x86_64|catalina|intel)
-    build_target "x86_64-apple-darwin" "Intel-Catalina"
+    build_x86_64
     ;;
   universal)
     build_universal
     ;;
   all)
-    build_target "aarch64-apple-darwin" "AppleSilicon"
-    build_target "x86_64-apple-darwin" "Intel-Catalina"
+    build_arm64
+    build_x86_64
     build_universal
     ;;
+  release)
+    build_arm64
+    build_x86_64
+    build_universal
+    package_zips
+    ;;
   *)
-    echo "Usage: $0 [all|arm64|x86_64|universal]"
+    echo "Usage: $0 [all|arm64|x86_64|universal|release]"
     exit 1
     ;;
 esac

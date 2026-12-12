@@ -572,3 +572,135 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     }
     hash
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::schema::{SchemaProfile, inspect_catalog};
+    use crate::previews::lrprev::extract_jpeg_from_lrprev;
+
+    /// Verifies backward compatibility with historical Lightroom 5/6 (`Adobe_DBVersion 0600000`)
+    /// catalog schemas (including NULL `systemOnly`, Lua REAL numeric columns, and legacy
+    /// `AgHg` `.lrprev` preview containers).
+    #[test]
+    fn loads_historical_lr6_catalog_and_legacy_lrprev_preview() {
+        let dir = std::env::temp_dir().join(format!(
+            "lr_light_legacy_lr6_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lrcat_path = dir.join("LegacyCatalog-LR6.lrcat");
+        {
+            let conn = Connection::open(&lrcat_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE Adobe_variablesTable (id_local INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                INSERT INTO Adobe_variablesTable (name, value) VALUES ('Adobe_DBVersion', '0600000');
+
+                CREATE TABLE AgLibraryRootFolder (id_local INTEGER PRIMARY KEY, name TEXT, absolutePath TEXT, relativePathFromCatalog TEXT);
+                INSERT INTO AgLibraryRootFolder VALUES (1, 'Pictures', '/Volumes/OldDisk/Photos/', NULL);
+
+                CREATE TABLE AgLibraryFolder (id_local INTEGER PRIMARY KEY, rootFolder INTEGER, pathFromRoot TEXT);
+                INSERT INTO AgLibraryFolder VALUES (10, 1, '2015/Summer/');
+
+                CREATE TABLE AgLibraryCollection (id_local INTEGER PRIMARY KEY, parent INTEGER, name TEXT, creationId TEXT, systemOnly INTEGER);
+                INSERT INTO AgLibraryCollection VALUES (20, NULL, 'Favorites', 'com.adobe.ag.library.collection', NULL);
+
+                CREATE TABLE AgLibraryCollectionImage (collection INTEGER, image INTEGER);
+                INSERT INTO AgLibraryCollectionImage VALUES (20, 100);
+
+                CREATE TABLE AgLibraryFile (id_local INTEGER PRIMARY KEY, id_global TEXT, folder INTEGER, baseName TEXT, extension TEXT);
+                INSERT INTO AgLibraryFile VALUES (50, 'ABCD1234-0000-0000-0000-000000000000', 10, 'IMG_2015', 'CR2');
+
+                CREATE TABLE Adobe_images (
+                    id_local INTEGER PRIMARY KEY, id_global TEXT, rootFile INTEGER,
+                    captureTime TEXT, rating REAL, pick REAL, colorLabels TEXT,
+                    fileWidth REAL, fileHeight REAL, orientation TEXT, copyName TEXT,
+                    pyramidIDCache TEXT, aspectRatioCache REAL
+                );
+                INSERT INTO Adobe_images VALUES (
+                    100, 'IMG-UUID-1', 50, '2015-07-04T14:30:00', 5.0, 1.0, 'Green',
+                    5472.0, 3648.0, 'AB', NULL, '', 1.5
+                );
+
+                CREATE TABLE AgHarvestedExifMetadata (
+                    image INTEGER, cameraModelRef INTEGER, lensRef INTEGER,
+                    focalLength REAL, aperture REAL, shutterSpeed REAL, isoSpeedRating REAL,
+                    gpsLatitude REAL, gpsLongitude REAL
+                );
+                CREATE TABLE AgInternedExifCameraModel (id_local INTEGER PRIMARY KEY, value TEXT);
+                CREATE TABLE AgInternedExifLens (id_local INTEGER PRIMARY KEY, value TEXT);
+                INSERT INTO AgInternedExifCameraModel VALUES (1, 'Canon EOS 6D');
+                INSERT INTO AgInternedExifLens VALUES (1, 'EF50mm f/1.4 USM');
+                INSERT INTO AgHarvestedExifMetadata VALUES (100, 1, 1, 50.0, 2.0, 7.0, 200.0, NULL, NULL);
+
+                CREATE TABLE AgLibraryKeyword (id_local INTEGER PRIMARY KEY, parent INTEGER, name TEXT);
+                CREATE TABLE AgLibraryKeywordImage (image INTEGER, tag INTEGER);
+                INSERT INTO AgLibraryKeyword VALUES (1, NULL, 'Travel');
+                INSERT INTO AgLibraryKeyword VALUES (2, 1, 'Alps');
+                INSERT INTO AgLibraryKeywordImage VALUES (100, 2);
+                ",
+            )
+            .unwrap();
+        }
+
+        // Create a matching legacy `Previews.lrdata` with an `AgHg` `.lrprev` container
+        let previews_dir = dir.join("LegacyCatalog-LR6 Previews.lrdata");
+        let uuid = "12345678-1111-2222-3333-444444444444";
+        let digest = "deadbeef";
+        let bucket = previews_dir.join("1").join("1234");
+        fs::create_dir_all(&bucket).unwrap();
+
+        {
+            let pconn = Connection::open(previews_dir.join("previews.db")).unwrap();
+            pconn
+                .execute_batch(
+                    "
+                    CREATE TABLE ImageCacheEntry (imageId INTEGER PRIMARY KEY, uuid TEXT, digest TEXT, orientation TEXT);
+                    INSERT INTO ImageCacheEntry VALUES (100, '12345678-1111-2222-3333-444444444444', 'deadbeef', 'AB');
+                    ",
+                )
+                .unwrap();
+        }
+
+        // Build a minimal valid `AgHg` `.lrprev` file containing a `level_1` JPEG payload
+        let fake_jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9];
+        let mut lrprev_bytes = Vec::new();
+        lrprev_bytes.extend_from_slice(b"AgHg");
+        let section_name = b"level_1\0";
+        let header_len: u16 = (24 + section_name.len()) as u16;
+        lrprev_bytes.extend_from_slice(&header_len.to_be_bytes());
+        lrprev_bytes.extend_from_slice(&1u16.to_be_bytes()); // version
+        lrprev_bytes.extend_from_slice(&(fake_jpeg.len() as u64).to_be_bytes()); // payload_len
+        lrprev_bytes.extend_from_slice(&0u64.to_be_bytes()); // padding_len
+        lrprev_bytes.extend_from_slice(section_name);
+        lrprev_bytes.extend_from_slice(&fake_jpeg);
+
+        let lrprev_path = bucket.join(format!("{uuid}-{digest}.lrprev"));
+        fs::write(&lrprev_path, &lrprev_bytes).unwrap();
+
+        let profile = SchemaProfile::default_bundled().unwrap();
+        let report = inspect_catalog(&lrcat_path, &profile).unwrap();
+        assert_eq!(report.db_version, "0600000");
+        assert!(report.missing_required_tables.is_empty());
+        assert!(report.query_checks.iter().all(|(_, r)| r.is_ok()));
+
+        let loaded =
+            load_catalog_with_progress(&lrcat_path, &profile, OpenMode::Auto, |_| {}).unwrap();
+        assert_eq!(loaded.db_version, "0600000");
+        assert_eq!(loaded.photos.len(), 1);
+        assert_eq!(loaded.photos[0].filename, "IMG_2015.CR2");
+        assert_eq!(loaded.photos[0].rating, 5);
+        assert_eq!(loaded.collection_tree.len(), 1);
+        assert_eq!(loaded.collection_tree[0].name, "Favorites");
+        assert_eq!(loaded.keyword_tree.len(), 1);
+        assert!(loaded.preview_index.is_some());
+
+        let extracted = extract_jpeg_from_lrprev(&lrprev_path, true, 0).unwrap();
+        assert_eq!(extracted, fake_jpeg);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

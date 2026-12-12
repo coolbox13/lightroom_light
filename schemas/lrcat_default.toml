@@ -3,7 +3,7 @@
 # You can place an override TOML file in the app's config directory without recompiling.
 
 name = "lightroom-classic-default"
-description = "Standard Lightroom Classic catalog schema (LrC 11 - 15+)"
+description = "Standard Lightroom & Lightroom Classic catalog schema (LR 4-6, LrC 7-15+)"
 
 [compatibility]
 # Tables expected to exist in a standard Lightroom Classic .lrcat database.
@@ -49,7 +49,7 @@ ORDER BY pathFromRoot COLLATE NOCASE
 collections = """
 SELECT id_local, parent, name, COALESCE(creationId, '')
 FROM AgLibraryCollection
-WHERE systemOnly = 0
+WHERE COALESCE(systemOnly, 0) = 0
 ORDER BY name COLLATE NOCASE
 """
 

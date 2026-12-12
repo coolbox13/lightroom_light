@@ -83,5 +83,12 @@ Record of key decisions and their rationale so future changes stay consistent.
 - **Decision:** Re-inject core EXIF tags (`DateTimeOriginal`, `Model`, `LensModel`, `FocalLength`, `FNumber`, `ISO`, `GPS`) into exported JPEGs using a compact pure-Rust TIFF/EXIF APP1 encoder (`src/export/exif.rs`) instead of bundling `exiftool`, and perform optional sRGB ICC profile conversion via macOS built-in `/usr/bin/sips --matchTo "/System/Library/ColorSync/Profiles/sRGB Profile.icc"`.
 - **Rationale:** Keeps the binary tiny, zero-dependency, and 100% Catalina 10.15 compatible while restoring essential capture/camera/GPS metadata stripped from Lightroom's `Previews.lrdata` JPEGs.
 
+## ADR-012: Broadened Intel macOS Floor (`10.13 High Sierra+`) & Historical `.lrcat` Support
+- **Date:** 2026-12-12
+- **Status:** Accepted
+- **Decision:** Lower `MACOSX_DEPLOYMENT_TARGET` for `x86_64-apple-darwin` from `10.15` to `10.13` (High Sierra), keep `arm64` at `11.0`, ship three release variants (**Universal**, **Apple Silicon `arm64`**, **Intel `x86_64`**), and verify backward compatibility with historical Lightroom 4–6 / LrC 7–10 schemas (`COALESCE(systemOnly, 0) = 0`, legacy `AgHg` `.lrprev` test).
+- **Rationale:** Empirical `otool -l` / `otool -L` / `nm -u` verification confirmed the `x86_64` binary emits `LC_VERSION_MIN_MACOSX 10.13`, links only pre-10.12 frameworks, and introduces no 10.14+/10.15+ symbols, significantly broadening usefulness for older Intel Macs stuck on High Sierra, Mojave, or Catalina.
+
+
 
 
